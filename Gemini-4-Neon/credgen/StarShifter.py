@@ -55,7 +55,10 @@ SECOND_WORDS = (
 )
 
 PASSWORD_SYMBOLS = "!@#$&"
-DEFAULT_OUTPUT_FILE = "credentials.txt"
+DEFAULT_OUTPUT_FILE = "starshifterproduct.txt"
+APP_NAME = "StarShifter"
+APP_AUTHOR = "Failure"
+APP_VERSION = "1.0.0"
 
 # Verified 2026-12-15 against live https://www.roblox.com/CreateAccount
 # (https://roblox.com/signup redirected to https://www.roblox.com/).
@@ -475,7 +478,7 @@ def open_roblox_signup_incognito(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Generate random username, password, and birthday entries."
+        description=f"{APP_NAME} by {APP_AUTHOR} v{APP_VERSION} - Generate random username, password, and birthday entries."
     )
     parser.add_argument(
         "-n",

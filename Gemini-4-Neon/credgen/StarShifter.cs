@@ -836,11 +836,11 @@ internal sealed class MainForm : Form
 
     public MainForm()
     {
-        _outputPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "credentials.txt");
+        _outputPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "starshifterproduct.txt");
 
         DoubleBuffered = true;
         KeyPreview = true;
-        Text = "Credgen by Failure v. 1.0.0";
+        Text = "StarShifter v1.0.0";
         ClientSize = new Size(804, 566);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
@@ -902,12 +902,20 @@ internal sealed class MainForm : Form
     {
         // Header
         Label title = new Label();
-        title.Text = "Credgen by Failure v. 1.0.0";
+        title.Text = "StarShifter";
         title.Font = _fontTitle;
         title.ForeColor = FgPrimary;
         title.Location = new Point(20, 14);
         title.AutoSize = true;
         Controls.Add(title);
+
+        Label authorVer = new Label();
+        authorVer.Text = "by Failure  •  version 1.0.0";
+        authorVer.Font = _fontSmall;
+        authorVer.ForeColor = FgMuted;
+        authorVer.Location = new Point(142, 23);
+        authorVer.AutoSize = true;
+        Controls.Add(authorVer);
 
         Label subtitle = new Label();
         subtitle.Text = "CSPRNG CREDENTIAL GENERATOR  •  ROBLOX INCOGNITO AUTOFILL";
@@ -1037,7 +1045,7 @@ internal sealed class MainForm : Form
         btnClearHist.Click += delegate
         {
             _lstHistory.Items.Clear();
-            _lblStatus.Text = "Session history cleared (credentials.txt kept intact)";
+            _lblStatus.Text = "Session history cleared (starshifterproduct.txt kept intact)";
         };
         histCard.Controls.Add(btnClearHist);
 
@@ -1084,19 +1092,19 @@ internal sealed class MainForm : Form
 
         _lblStatus = new Label();
         _lblStatus.Location = new Point(20, 8);
-        _lblStatus.Size = new Size(576, 20);
+        _lblStatus.Size = new Size(540, 20);
         _lblStatus.Font = _fontSmall;
         _lblStatus.ForeColor = FgSecondary;
         _lblStatus.Text = "Ready";
         footer.Controls.Add(_lblStatus);
 
         Label lblFileTag = new Label();
-        lblFileTag.Location = new Point(604, 8);
-        lblFileTag.Size = new Size(180, 20);
+        lblFileTag.Location = new Point(564, 8);
+        lblFileTag.Size = new Size(220, 20);
         lblFileTag.Font = _fontSmall;
         lblFileTag.ForeColor = FgMuted;
         lblFileTag.TextAlign = ContentAlignment.TopRight;
-        lblFileTag.Text = "Auto-save: credentials.txt";
+        lblFileTag.Text = "Auto-save: starshifterproduct.txt";
         footer.Controls.Add(lblFileTag);
     }
 
