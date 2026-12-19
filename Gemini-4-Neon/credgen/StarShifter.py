@@ -317,12 +317,73 @@ def _wait_for_cdp_page_ws(port: int, target_host: str, timeout: float = 15.0) ->
     raise RuntimeError(f"Chrome DevTools endpoint did not become ready on port {port}: {last_err}")
 
 
+def _is_transient_cdp_context_error(msg: str) -> bool:
+    low = msg.lower()
+    return (
+        "execution context was destroyed" in low
+        or "cannot find context" in low
+        or "cannot find default execution context" in low
+        or "inspected target navigated" in low
+        or "unique context id not found" in low
+    )
+
+
+def _eval_js_with_retry(
+    ws: _CdpWebSocket,
+    expression: str,
+    timeout: float = 25.0,
+) -> dict:
+    """Evaluate async JS over CDP, retrying cleanly if navigation destroys the execution context."""
+    deadline = time.monotonic() + timeout
+    last_err: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            res = ws.call(
+                "Runtime.evaluate",
+                {
+                    "expression": expression,
+                    "awaitPromise": True,
+                    "returnByValue": True,
+                },
+            )
+            exc = res.get("exceptionDetails")
+            if exc:
+                text = json.dumps(exc)
+                if _is_transient_cdp_context_error(text):
+                    time.sleep(0.35)
+                    continue
+                raise RuntimeError(f"CDP JS exception: {text}")
+            return res
+        except RuntimeError as err:
+            if _is_transient_cdp_context_error(str(err)):
+                last_err = err
+                time.sleep(0.35)
+                continue
+            raise
+    raise RuntimeError(f"CDP Runtime.evaluate timed out during navigation: {last_err}")
+
+
 def _build_roblox_probe_js() -> str:
     return """(async () => {
-  const deadline = Date.now() + 3500;
+  const isVisible = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const deadline = Date.now() + 6000;
   while (Date.now() < deadline) {
-    if (document.querySelector('#signup-username, input[name="signupUsername"]')) {
+    const u = document.querySelector('#signup-username, input[name="signupUsername"], input[autocomplete="signup-username"], input[autocomplete="username"]');
+    const p = document.querySelector('#signup-password, input[name="signupPassword"], input[type="password"]');
+    const m = document.querySelector('#MonthDropdown, select[name="birthdayMonth"]');
+    if (isVisible(u) || isVisible(p) || isVisible(m)) {
       return { hasForm: true, url: location.href, host: location.hostname, path: location.pathname };
+    }
+    if (document.readyState === 'complete') {
+      const h = (location.hostname || '').toLowerCase();
+      const path = (location.pathname || '').toLowerCase();
+      if (h.includes('roblox.com') && !path.includes('createaccount') && !path.includes('signup')) {
+        return { hasForm: false, url: location.href, host: location.hostname, path: location.pathname };
+      }
     }
     await new Promise(r => setTimeout(r, 150));
   }
@@ -333,65 +394,238 @@ def _build_roblox_probe_js() -> str:
 def _build_roblox_fill_js(username: str, password: str, birthday: date) -> str:
     payload = {
         "month": ROBLOX_MONTH_VALUES[birthday.month - 1],
+        "monthIndex": birthday.month,
         "day": f"{birthday.day:02d}",
+        "dayNum": str(birthday.day),
         "year": f"{birthday.year:04d}",
         "username": username,
         "password": password,
         "selectors": ROBLOX_SELECTORS,
     }
     return f"""(async (cfg) => {{
-  const pick = (list) => {{
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+  const isVisible = (el) => {{
+    if (!el || el.disabled) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }};
+
+  const pickVisible = (list) => {{
     for (const sel of list) {{
-      const el = document.querySelector(sel);
-      if (el) return el;
+      for (const el of document.querySelectorAll(sel)) {{
+        if (isVisible(el)) return el;
+      }}
     }}
     return null;
   }};
 
-  const setNativeValue = (el, value) => {{
+  const findSelectByOptions = (kind) => {{
+    for (const sel of document.querySelectorAll('select')) {{
+      if (!isVisible(sel) || sel.options.length < 10) continue;
+      const vals = Array.from(sel.options).map(o => (o.value || '').trim().toLowerCase());
+      const texts = Array.from(sel.options).map(o => (o.text || '').trim().toLowerCase());
+      if (kind === 'month' && (vals.includes('jan') || texts.some(t => t === 'january'))) return sel;
+      if (kind === 'day' && (vals.includes('01') || vals.includes('1')) && (vals.includes('28') || vals.includes('31'))) return sel;
+      if (kind === 'year' && vals.includes('2000') && vals.includes('1996')) return sel;
+    }}
+    return null;
+  }};
+
+  const findFields = () => {{
+    const month = pickVisible(cfg.selectors.month) || findSelectByOptions('month');
+    const day = pickVisible(cfg.selectors.day) || findSelectByOptions('day');
+    const year = pickVisible(cfg.selectors.year) || findSelectByOptions('year');
+    const username = pickVisible([
+      ...cfg.selectors.username,
+      'input[autocomplete="signup-username"]',
+      'input[autocomplete="username"]',
+      'input[placeholder*="real name" i]',
+      'input[placeholder*="username" i]',
+      'input[aria-label*="username" i]',
+    ]);
+    const password = pickVisible([
+      ...cfg.selectors.password,
+      'input[autocomplete="new-password"]',
+      'input[type="password"]',
+    ]);
+    return {{ month, day, year, username, password }};
+  }};
+
+  const setReactValue = (el, targetVal) => {{
     const proto = el.tagName === 'SELECT'
       ? HTMLSelectElement.prototype
       : HTMLInputElement.prototype;
     const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    const prev = el.value;
+    el.focus();
     if (setter) {{
-      setter.call(el, value);
+      setter.call(el, targetVal);
     }} else {{
-      el.value = value;
+      el.value = targetVal;
+    }}
+    if (el._valueTracker) {{
+      el._valueTracker.setValue(prev);
     }}
     el.dispatchEvent(new Event('input', {{ bubbles: true }}));
     el.dispatchEvent(new Event('change', {{ bubbles: true }}));
     el.dispatchEvent(new Event('blur', {{ bubbles: true }}));
-    return el.value === value;
+    return el.value === targetVal;
   }};
 
-  const deadline = Date.now() + 15000;
-  let els = null;
+  const resolveOptionValue = (sel, candidates) => {{
+    const opts = Array.from(sel.options || []);
+    for (const cand of candidates) {{
+      const low = String(cand).toLowerCase();
+      const exact = opts.find(o => !o.disabled && String(o.value).toLowerCase() === low);
+      if (exact) return exact.value;
+    }}
+    for (const cand of candidates) {{
+      const low = String(cand).toLowerCase();
+      const byText = opts.find(o => !o.disabled && (o.text || '').trim().toLowerCase().startsWith(low));
+      if (byText) return byText.value;
+    }}
+    return candidates[0];
+  }};
+
+  const findNextStepButton = () => {{
+    const allowed = new Set(['continue', 'next']);
+    for (const btn of document.querySelectorAll('button, input[type="button"], input[type="submit"]')) {{
+      if (!isVisible(btn)) continue;
+      const txt = (btn.innerText || btn.textContent || btn.value || '').trim().toLowerCase();
+      if (allowed.has(txt)) return btn;
+    }}
+    return null;
+  }};
+
+  const mCands = [cfg.month, String(cfg.monthIndex).padStart(2, '0'), String(cfg.monthIndex)];
+  const dCands = [cfg.day, cfg.dayNum];
+
+  const fillStepFields = async (els, want) => {{
+    const filled = {{}};
+    for (let attempt = 0; attempt < 3; attempt++) {{
+      if (want.year && els.year) {{
+        filled.year = setReactValue(els.year, resolveOptionValue(els.year, [cfg.year]));
+        await sleep(80);
+      }}
+      if (want.month && els.month) {{
+        filled.month = setReactValue(els.month, resolveOptionValue(els.month, mCands));
+        await sleep(80);
+      }}
+      if (want.day && els.day) {{
+        filled.day = setReactValue(els.day, resolveOptionValue(els.day, dCands));
+        await sleep(80);
+      }}
+      if (want.username && els.username) {{
+        filled.username = setReactValue(els.username, cfg.username);
+        await sleep(80);
+      }}
+      if (want.password && els.password) {{
+        filled.password = setReactValue(els.password, cfg.password);
+        await sleep(80);
+      }}
+
+      await sleep(180);
+      const ok =
+        (!want.year || (els.year && els.year.value === resolveOptionValue(els.year, [cfg.year]))) &&
+        (!want.month || (els.month && els.month.value === resolveOptionValue(els.month, mCands))) &&
+        (!want.day || (els.day && els.day.value === resolveOptionValue(els.day, dCands))) &&
+        (!want.username || (els.username && els.username.value === cfg.username)) &&
+        (!want.password || (els.password && els.password.value === cfg.password));
+      if (ok) return {{ ok: true, filled, attempts: attempt + 1 }};
+    }}
+    return {{ ok: false, filled, attempts: 3 }};
+  }};
+
+  // Wait for either single-step UI, multi-step Step 1 (birthday+username), or multi-step Step 2 (password)
+  const deadline = Date.now() + 20000;
+  let els = findFields();
+  let mode = null;
   while (Date.now() < deadline) {{
-    els = {{
-      month: pick(cfg.selectors.month),
-      day: pick(cfg.selectors.day),
-      year: pick(cfg.selectors.year),
-      username: pick(cfg.selectors.username),
-      password: pick(cfg.selectors.password),
-    }};
-    if (els.month && els.day && els.year && els.username && els.password) break;
-    await new Promise(r => setTimeout(r, 200));
+    if (document.readyState !== 'loading') {{
+      els = findFields();
+      const bdayReady = els.month && els.day && els.year
+        && els.month.options.length > 1
+        && els.day.options.length > 1
+        && els.year.options.length > 1;
+      if (bdayReady && els.username && els.password) {{
+        mode = 'single_step';
+        break;
+      }}
+      if (bdayReady && els.username && !els.password) {{
+        await sleep(400);
+        els = findFields();
+        mode = els.password ? 'single_step' : 'multi_step_1';
+        break;
+      }}
+      if (!els.username && !els.month && els.password) {{
+        mode = 'multi_step_2';
+        break;
+      }}
+    }}
+    await sleep(200);
+  }}
+
+  await sleep(250);
+
+  if (mode === 'single_step') {{
+    const r = await fillStepFields(els, {{ year: true, month: true, day: true, username: true, password: true }});
+    return {{ ok: r.ok, mode, url: location.href, missing: [], filled: r.filled, attempts: r.attempts }};
+  }}
+
+  if (mode === 'multi_step_2') {{
+    const r = await fillStepFields(els, {{ password: true }});
+    return {{ ok: r.ok, mode, url: location.href, missing: [], filled: r.filled, attempts: r.attempts }};
+  }}
+
+  if (mode === 'multi_step_1') {{
+    const r1 = await fillStepFields(els, {{ year: true, month: true, day: true, username: true }});
+    const combined = Object.assign({{}}, r1.filled);
+    if (!r1.ok) {{
+      return {{ ok: false, mode, url: location.href, missing: ['step1_verify'], filled: combined, attempts: r1.attempts }};
+    }}
+
+    // Wait briefly for Continue/Next button to enable, then advance to Password step (never click Sign Up / Add password)
+    const nextDeadline = Date.now() + 6000;
+    let clickedNext = false;
+    while (Date.now() < nextDeadline) {{
+      const nextBtn = findNextStepButton();
+      if (nextBtn) {{
+        nextBtn.click();
+        clickedNext = true;
+        break;
+      }}
+      await sleep(200);
+    }}
+
+    if (!clickedNext) {{
+      return {{ ok: false, mode, url: location.href, missing: ['next_button'], filled: combined, attempts: r1.attempts }};
+    }}
+
+    // Wait for Step 2 Password input to mount, then fill without clicking "Add password"
+    const step2Deadline = Date.now() + 12000;
+    let passEl = null;
+    while (Date.now() < step2Deadline) {{
+      const cur = findFields();
+      if (cur.password) {{
+        passEl = cur.password;
+        break;
+      }}
+      await sleep(200);
+    }}
+
+    if (!passEl) {{
+      return {{ ok: false, mode: 'multi_step_2', url: location.href, missing: ['password'], filled: combined, attempts: r1.attempts }};
+    }}
+
+    await sleep(200);
+    const r2 = await fillStepFields({{ password: passEl }}, {{ password: true }});
+    Object.assign(combined, r2.filled);
+    return {{ ok: r2.ok, mode: 'multi_step', url: location.href, missing: [], filled: combined, attempts: r1.attempts + r2.attempts }};
   }}
 
   const missing = Object.entries(els).filter(([, v]) => !v).map(([k]) => k);
-  const filled = {{}};
-  if (els.month) filled.month = setNativeValue(els.month, cfg.month);
-  if (els.day) filled.day = setNativeValue(els.day, cfg.day);
-  if (els.year) filled.year = setNativeValue(els.year, cfg.year);
-  if (els.username) filled.username = setNativeValue(els.username, cfg.username);
-  if (els.password) filled.password = setNativeValue(els.password, cfg.password);
-
-  return {{
-    ok: missing.length === 0 && Object.values(filled).every(Boolean),
-    url: location.href,
-    missing,
-    filled,
-  }};
+  return {{ ok: false, mode: 'unknown', url: location.href, missing, filled: {{}}, attempts: 0 }};
 }})({json.dumps(payload)})"""
 
 
@@ -411,7 +645,7 @@ def open_roblox_signup_incognito(
         )
 
     port = _pick_free_port()
-    user_data_dir = tempfile.mkdtemp(prefix="credgen-chrome-")
+    user_data_dir = tempfile.mkdtemp(prefix="starshifter-chrome-")
     cmd = [
         binary,
         "--incognito",
@@ -438,20 +672,13 @@ def open_roblox_signup_incognito(
 
     proc = subprocess.Popen(cmd, **popen_kwargs)
     target_host = (urlparse(signup_url).hostname or "").lower()
-    ws_url = _wait_for_cdp_page_ws(port, target_host)
+    ws_url = _wait_for_cdp_page_ws(port, target_host, timeout=20.0)
 
-    with _CdpWebSocket(ws_url, timeout=25.0) as ws:
+    with _CdpWebSocket(ws_url, timeout=35.0) as ws:
         ws.call("Page.enable")
         ws.call("Runtime.enable")
 
-        probe_res = ws.call(
-            "Runtime.evaluate",
-            {
-                "expression": _build_roblox_probe_js(),
-                "awaitPromise": True,
-                "returnByValue": True,
-            },
-        )
+        probe_res = _eval_js_with_retry(ws, _build_roblox_probe_js(), timeout=15.0)
         probe_val = (probe_res.get("result") or {}).get("value") or {}
         if (
             not probe_val.get("hasForm")
@@ -459,15 +686,10 @@ def open_roblox_signup_incognito(
             and "createaccount" not in str(probe_val.get("path", "")).lower()
         ):
             ws.call("Page.navigate", {"url": ROBLOX_CREATE_ACCOUNT_URL})
-            time.sleep(1.0)
+            time.sleep(0.8)
 
-        fill_res = ws.call(
-            "Runtime.evaluate",
-            {
-                "expression": _build_roblox_fill_js(username, password, birthday),
-                "awaitPromise": True,
-                "returnByValue": True,
-            },
+        fill_res = _eval_js_with_retry(
+            ws, _build_roblox_fill_js(username, password, birthday), timeout=30.0
         )
         value = (fill_res.get("result") or {}).get("value")
         if not isinstance(value, dict):

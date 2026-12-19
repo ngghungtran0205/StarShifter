@@ -279,7 +279,7 @@ internal static class RobloxChromeAutofill
 
     private static async Task<string> WaitForCdpWebSocketUrlAsync(int port, CancellationToken ct)
     {
-        DateTime deadline = DateTime.UtcNow.AddSeconds(15);
+        DateTime deadline = DateTime.UtcNow.AddSeconds(20);
         string[] endpoints = new string[] { "/json/list", "/json" };
         Regex objRegex = new Regex(@"\{[^{}]*""type""\s*:\s*""page""[^{}]*\}", RegexOptions.Singleline);
         Regex wsRegex = new Regex(@"""webSocketDebuggerUrl""\s*:\s*""([^""]+)""");
@@ -294,7 +294,14 @@ internal static class RobloxChromeAutofill
                 {
                     HttpWebRequest req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + endpoints[e]);
                     req.Timeout = 2000;
-                    using (HttpWebResponse resp = (HttpWebResponse)await req.GetResponseAsync())
+                    Task<WebResponse> respTask = req.GetResponseAsync();
+                    Task completed = await Task.WhenAny(respTask, Task.Delay(2000, ct));
+                    if (completed != respTask)
+                    {
+                        try { req.Abort(); } catch { }
+                        continue;
+                    }
+                    using (HttpWebResponse resp = (HttpWebResponse)await respTask)
                     using (Stream stream = resp.GetResponseStream())
                     using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
                     {
@@ -345,7 +352,7 @@ internal static class RobloxChromeAutofill
         await ws.SendAsync(new ArraySegment<byte>(sendBytes), WebSocketMessageType.Text, true, ct);
 
         byte[] recvBuf = new byte[16384];
-        string idToken = "\"id\":" + id.ToString(CultureInfo.InvariantCulture);
+        Regex idRegex = new Regex("\"id\"\\s*:\\s*" + id.ToString(CultureInfo.InvariantCulture) + "(?=[,\\s}])");
         while (true)
         {
             using (MemoryStream ms = new MemoryStream())
@@ -363,7 +370,7 @@ internal static class RobloxChromeAutofill
                 while (!result.EndOfMessage);
 
                 string msg = Encoding.UTF8.GetString(ms.ToArray());
-                if (msg.IndexOf(idToken, StringComparison.Ordinal) >= 0)
+                if (idRegex.IsMatch(msg))
                 {
                     return msg;
                 }
@@ -371,19 +378,53 @@ internal static class RobloxChromeAutofill
         }
     }
 
+    private static bool IsTransientNavError(string cdpResponse)
+    {
+        return cdpResponse.IndexOf("Execution context was destroyed", StringComparison.OrdinalIgnoreCase) >= 0
+            || cdpResponse.IndexOf("Cannot find context", StringComparison.OrdinalIgnoreCase) >= 0
+            || cdpResponse.IndexOf("Cannot find default execution context", StringComparison.OrdinalIgnoreCase) >= 0
+            || cdpResponse.IndexOf("Unique context id not found", StringComparison.OrdinalIgnoreCase) >= 0
+            || cdpResponse.IndexOf("Inspected target navigated", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    private static async Task<string> EvalJsWithRetryAsync(ClientWebSocket ws, int[] idBox, string expression, int timeoutSeconds, CancellationToken ct)
+    {
+        DateTime deadline = DateTime.UtcNow.AddSeconds(timeoutSeconds);
+        string paramsJson = "{\"expression\":" + JsonEscape(expression) + ",\"awaitPromise\":true,\"returnByValue\":true}";
+        while (DateTime.UtcNow < deadline)
+        {
+            ct.ThrowIfCancellationRequested();
+            string resp = await SendCdpCommandAsync(ws, idBox[0]++, "Runtime.evaluate", paramsJson, ct);
+            if (IsTransientNavError(resp))
+            {
+                await Task.Delay(350, ct);
+                continue;
+            }
+            return resp;
+        }
+        throw new TimeoutException("Timed out waiting for page navigation to settle.");
+    }
+
     private static string BuildProbeJs()
     {
         return "(async () => {"
-            + "const deadline = Date.now() + 3500;"
+            + "const isVisible = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };"
+            + "const deadline = Date.now() + 6000;"
             + "while (Date.now() < deadline) {"
-            + "  if (document.querySelector('#signup-username, input[name=\"signupUsername\"]')) {"
-            + "    return 'HAS_FORM';"
+            + "  const u = document.querySelector('#signup-username, input[name=\"signupUsername\"], input[autocomplete=\"signup-username\"], input[autocomplete=\"username\"]');"
+            + "  const p = document.querySelector('#signup-password, input[name=\"signupPassword\"], input[type=\"password\"]');"
+            + "  const m = document.querySelector('#MonthDropdown, select[name=\"birthdayMonth\"]');"
+            + "  if (isVisible(u) || isVisible(p) || isVisible(m)) return 'HAS_FORM';"
+            + "  if (document.readyState === 'complete') {"
+            + "    const h = (location.hostname || '').toLowerCase();"
+            + "    const path = (location.pathname || '').toLowerCase();"
+            + "    if (h.indexOf('roblox.com') >= 0 && path.indexOf('createaccount') < 0 && path.indexOf('signup') < 0) return 'NEED_NAV';"
             + "  }"
             + "  await new Promise(r => setTimeout(r, 150));"
             + "}"
-            + "const h = location.hostname.toLowerCase();"
-            + "const p = location.pathname.toLowerCase();"
-            + "if (h.indexOf('roblox.com') >= 0 && p.indexOf('createaccount') < 0) return 'NEED_NAV';"
+            + "const h = (location.hostname || '').toLowerCase();"
+            + "const path = (location.pathname || '').toLowerCase();"
+            + "if (h.indexOf('roblox.com') >= 0 && path.indexOf('createaccount') < 0) return 'NEED_NAV';"
             + "return 'NO_FORM';"
             + "})()";
     }
@@ -391,32 +432,128 @@ internal static class RobloxChromeAutofill
     private static string BuildFillJs(string username, string password, DateTime birthday)
     {
         string monthVal = MonthValues[birthday.Month - 1];
+        string monthIdx = birthday.Month.ToString(CultureInfo.InvariantCulture);
         string dayVal = birthday.Day.ToString("00", CultureInfo.InvariantCulture);
+        string dayNum = birthday.Day.ToString(CultureInfo.InvariantCulture);
         string yearVal = birthday.Year.ToString("0000", CultureInfo.InvariantCulture);
 
         return "(async (cfg) => {"
-            + "const pick = (list) => { for (const s of list) { const e = document.querySelector(s); if (e) return e; } return null; };"
-            + "const setNative = (el, val) => {"
+            + "const sleep = (ms) => new Promise(r => setTimeout(r, ms));"
+            + "const isVisible = (el) => { if (!el || el.disabled) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };"
+            + "const pickVisible = (list) => {"
+            + "  for (const s of list) {"
+            + "    for (const el of document.querySelectorAll(s)) { if (isVisible(el)) return el; }"
+            + "  }"
+            + "  return null;"
+            + "};"
+            + "const findSelectByOpts = (kind) => {"
+            + "  for (const sel of document.querySelectorAll('select')) {"
+            + "    if (!isVisible(sel) || sel.options.length < 10) continue;"
+            + "    const vals = Array.from(sel.options).map(o => (o.value || '').trim().toLowerCase());"
+            + "    const texts = Array.from(sel.options).map(o => (o.text || '').trim().toLowerCase());"
+            + "    if (kind === 'month' && (vals.indexOf('jan') >= 0 || texts.indexOf('january') >= 0)) return sel;"
+            + "    if (kind === 'day' && (vals.indexOf('01') >= 0 || vals.indexOf('1') >= 0) && (vals.indexOf('28') >= 0 || vals.indexOf('31') >= 0)) return sel;"
+            + "    if (kind === 'year' && vals.indexOf('2000') >= 0 && vals.indexOf('1996') >= 0) return sel;"
+            + "  }"
+            + "  return null;"
+            + "};"
+            + "const findFields = () => ({"
+            + "  month: pickVisible(['#MonthDropdown', 'select[name=\"birthdayMonth\"]']) || findSelectByOpts('month'),"
+            + "  day: pickVisible(['#DayDropdown', 'select[name=\"birthdayDay\"]']) || findSelectByOpts('day'),"
+            + "  year: pickVisible(['#YearDropdown', 'select[name=\"birthdayYear\"]']) || findSelectByOpts('year'),"
+            + "  username: pickVisible(['#signup-username', 'input[name=\"signupUsername\"]', 'input[autocomplete=\"signup-username\"]', 'input[autocomplete=\"username\"]', 'input[placeholder*=\"real name\" i]', 'input[placeholder*=\"username\" i]']),"
+            + "  password: pickVisible(['#signup-password', 'input[name=\"signupPassword\"]', 'input[autocomplete=\"new-password\"]', 'input[type=\"password\"]'])"
+            + "});"
+            + "const setReact = (el, val) => {"
             + "  const proto = el.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype;"
             + "  const d = Object.getOwnPropertyDescriptor(proto, 'value');"
+            + "  const prev = el.value;"
+            + "  el.focus();"
             + "  if (d && d.set) d.set.call(el, val); else el.value = val;"
+            + "  if (el._valueTracker) el._valueTracker.setValue(prev);"
             + "  el.dispatchEvent(new Event('input', { bubbles: true }));"
             + "  el.dispatchEvent(new Event('change', { bubbles: true }));"
             + "  el.dispatchEvent(new Event('blur', { bubbles: true }));"
             + "  return el.value === val;"
             + "};"
-            + "const deadline = Date.now() + 15000;"
-            + "let els = null;"
+            + "const resolveOpt = (sel, cands) => {"
+            + "  const opts = Array.from(sel.options || []);"
+            + "  for (const c of cands) {"
+            + "    const low = String(c).toLowerCase();"
+            + "    const ex = opts.find(o => !o.disabled && String(o.value).toLowerCase() === low);"
+            + "    if (ex) return ex.value;"
+            + "  }"
+            + "  for (const c of cands) {"
+            + "    const low = String(c).toLowerCase();"
+            + "    const tx = opts.find(o => !o.disabled && (o.text || '').trim().toLowerCase().indexOf(low) === 0);"
+            + "    if (tx) return tx.value;"
+            + "  }"
+            + "  return cands[0];"
+            + "};"
+            + "const findNextBtn = () => {"
+            + "  for (const b of document.querySelectorAll('button, input[type=\"button\"], input[type=\"submit\"]')) {"
+            + "    if (!isVisible(b)) continue;"
+            + "    const t = (b.innerText || b.textContent || b.value || '').trim().toLowerCase();"
+            + "    if (t === 'continue' || t === 'next') return b;"
+            + "  }"
+            + "  return null;"
+            + "};"
+            + "const mCands = [cfg.month, cfg.monthIdx.padStart(2, '0'), cfg.monthIdx];"
+            + "const dCands = [cfg.day, cfg.dayNum];"
+            + "const fillStep = async (els, want) => {"
+            + "  for (let attempt = 0; attempt < 3; attempt++) {"
+            + "    if (want.year && els.year) { setReact(els.year, resolveOpt(els.year, [cfg.year])); await sleep(80); }"
+            + "    if (want.month && els.month) { setReact(els.month, resolveOpt(els.month, mCands)); await sleep(80); }"
+            + "    if (want.day && els.day) { setReact(els.day, resolveOpt(els.day, dCands)); await sleep(80); }"
+            + "    if (want.username && els.username) { setReact(els.username, cfg.username); await sleep(80); }"
+            + "    if (want.password && els.password) { setReact(els.password, cfg.password); await sleep(80); }"
+            + "    await sleep(180);"
+            + "    const ok ="
+            + "      (!want.year || (els.year && els.year.value === resolveOpt(els.year, [cfg.year]))) &&"
+            + "      (!want.month || (els.month && els.month.value === resolveOpt(els.month, mCands))) &&"
+            + "      (!want.day || (els.day && els.day.value === resolveOpt(els.day, dCands))) &&"
+            + "      (!want.username || (els.username && els.username.value === cfg.username)) &&"
+            + "      (!want.password || (els.password && els.password.value === cfg.password));"
+            + "    if (ok) return attempt + 1;"
+            + "  }"
+            + "  return 0;"
+            + "};"
+            + "const deadline = Date.now() + 20000;"
+            + "let els = findFields();"
+            + "let mode = null;"
             + "while (Date.now() < deadline) {"
-            + "  els = {"
-            + "    month: pick(['#MonthDropdown', 'select[name=\"birthdayMonth\"]']),"
-            + "    day: pick(['#DayDropdown', 'select[name=\"birthdayDay\"]']),"
-            + "    year: pick(['#YearDropdown', 'select[name=\"birthdayYear\"]']),"
-            + "    username: pick(['#signup-username', 'input[name=\"signupUsername\"]']),"
-            + "    password: pick(['#signup-password', 'input[name=\"signupPassword\"]'])"
-            + "  };"
-            + "  if (els.month && els.day && els.year && els.username && els.password) break;"
-            + "  await new Promise(r => setTimeout(r, 200));"
+            + "  if (document.readyState !== 'loading') {"
+            + "    els = findFields();"
+            + "    const bdayReady = els.month && els.day && els.year && els.month.options.length > 1 && els.day.options.length > 1 && els.year.options.length > 1;"
+            + "    if (bdayReady && els.username && els.password) { mode = 'single'; break; }"
+            + "    if (bdayReady && els.username && !els.password) { await sleep(400); els = findFields(); mode = els.password ? 'single' : 'multi1'; break; }"
+            + "    if (!els.username && !els.month && els.password) { mode = 'multi2'; break; }"
+            + "  }"
+            + "  await sleep(200);"
+            + "}"
+            + "await sleep(250);"
+            + "if (mode === 'single') {"
+            + "  const a = await fillStep(els, { year: true, month: true, day: true, username: true, password: true });"
+            + "  return a > 0 ? ('OK|single|' + location.href) : ('PARTIAL|verify_mismatch|' + location.href);"
+            + "}"
+            + "if (mode === 'multi2') {"
+            + "  const a = await fillStep(els, { password: true });"
+            + "  return a > 0 ? ('OK|multi2|' + location.href) : ('PARTIAL|password_verify|' + location.href);"
+            + "}"
+            + "if (mode === 'multi1') {"
+            + "  const a1 = await fillStep(els, { year: true, month: true, day: true, username: true });"
+            + "  if (a1 === 0) return 'PARTIAL|step1_verify|' + location.href;"
+            + "  const nd = Date.now() + 6000;"
+            + "  let clicked = false;"
+            + "  while (Date.now() < nd) { const nb = findNextBtn(); if (nb) { nb.click(); clicked = true; break; } await sleep(200); }"
+            + "  if (!clicked) return 'PARTIAL|next_button|' + location.href;"
+            + "  const s2 = Date.now() + 12000;"
+            + "  let passEl = null;"
+            + "  while (Date.now() < s2) { const c = findFields(); if (c.password) { passEl = c.password; break; } await sleep(200); }"
+            + "  if (!passEl) return 'PARTIAL|step2_password|' + location.href;"
+            + "  await sleep(200);"
+            + "  const a2 = await fillStep({ password: passEl }, { password: true });"
+            + "  return a2 > 0 ? ('OK|multi|' + location.href) : ('PARTIAL|step2_verify|' + location.href);"
             + "}"
             + "const missing = [];"
             + "if (!els.month) missing.push('month');"
@@ -424,16 +561,12 @@ internal static class RobloxChromeAutofill
             + "if (!els.year) missing.push('year');"
             + "if (!els.username) missing.push('username');"
             + "if (!els.password) missing.push('password');"
-            + "const ok = missing.length === 0"
-            + "  && setNative(els.month, cfg.month)"
-            + "  && setNative(els.day, cfg.day)"
-            + "  && setNative(els.year, cfg.year)"
-            + "  && setNative(els.username, cfg.username)"
-            + "  && setNative(els.password, cfg.password);"
-            + "return ok ? ('OK|' + location.href) : ('PARTIAL|' + missing.join(',') + '|' + location.href);"
+            + "return 'PARTIAL|' + missing.join(',') + '|' + location.href;"
             + "})({"
             + "month:" + JsonEscape(monthVal) + ","
+            + "monthIdx:" + JsonEscape(monthIdx) + ","
             + "day:" + JsonEscape(dayVal) + ","
+            + "dayNum:" + JsonEscape(dayNum) + ","
             + "year:" + JsonEscape(yearVal) + ","
             + "username:" + JsonEscape(username) + ","
             + "password:" + JsonEscape(password)
@@ -449,7 +582,7 @@ internal static class RobloxChromeAutofill
         }
 
         int port = PickFreePort();
-        string userDataDir = Path.Combine(Path.GetTempPath(), "credgen-chrome-" + Guid.NewGuid().ToString("N"));
+        string userDataDir = Path.Combine(Path.GetTempPath(), "starshifter-chrome-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(userDataDir);
 
         string args = "--incognito"
@@ -462,27 +595,25 @@ internal static class RobloxChromeAutofill
         psi.UseShellExecute = false;
         Process.Start(psi);
 
-        using (CancellationTokenSource cts = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
+        using (CancellationTokenSource cts = new CancellationTokenSource(TimeSpan.FromSeconds(45)))
         {
             string wsUrl = await WaitForCdpWebSocketUrlAsync(port, cts.Token);
             using (ClientWebSocket ws = new ClientWebSocket())
             {
                 await ws.ConnectAsync(new Uri(wsUrl), cts.Token);
-                int id = 1;
-                await SendCdpCommandAsync(ws, id++, "Page.enable", "{}", cts.Token);
-                await SendCdpCommandAsync(ws, id++, "Runtime.enable", "{}", cts.Token);
+                int[] idBox = new int[] { 1 };
+                await SendCdpCommandAsync(ws, idBox[0]++, "Page.enable", "{}", cts.Token);
+                await SendCdpCommandAsync(ws, idBox[0]++, "Runtime.enable", "{}", cts.Token);
 
-                string probeParams = "{\"expression\":" + JsonEscape(BuildProbeJs()) + ",\"awaitPromise\":true,\"returnByValue\":true}";
-                string probeResp = await SendCdpCommandAsync(ws, id++, "Runtime.evaluate", probeParams, cts.Token);
+                string probeResp = await EvalJsWithRetryAsync(ws, idBox, BuildProbeJs(), 15, cts.Token);
                 if (probeResp.IndexOf("NEED_NAV", StringComparison.Ordinal) >= 0)
                 {
                     string navParams = "{\"url\":" + JsonEscape(CreateAccountUrl) + "}";
-                    await SendCdpCommandAsync(ws, id++, "Page.navigate", navParams, cts.Token);
-                    await Task.Delay(1000, cts.Token);
+                    await SendCdpCommandAsync(ws, idBox[0]++, "Page.navigate", navParams, cts.Token);
+                    await Task.Delay(800, cts.Token);
                 }
 
-                string fillParams = "{\"expression\":" + JsonEscape(BuildFillJs(username, password, birthday)) + ",\"awaitPromise\":true,\"returnByValue\":true}";
-                string fillResp = await SendCdpCommandAsync(ws, id++, "Runtime.evaluate", fillParams, cts.Token);
+                string fillResp = await EvalJsWithRetryAsync(ws, idBox, BuildFillJs(username, password, birthday), 30, cts.Token);
 
                 try
                 {
@@ -496,7 +627,12 @@ internal static class RobloxChromeAutofill
                 {
                     return "Filled Roblox signup in incognito Chrome (Create Account NOT clicked)";
                 }
-                return "Opened incognito Chrome, but some signup fields were not found";
+                Match partialMatch = Regex.Match(fillResp, @"PARTIAL\|([^|""]+)\|");
+                if (partialMatch.Success)
+                {
+                    return "Partial fill (" + partialMatch.Groups[1].Value + ") — check incognito Chrome";
+                }
+                return "Opened incognito Chrome, but signup form did not finish loading";
             }
         }
     }
@@ -777,6 +913,552 @@ internal sealed class HistoryEntry
     }
 }
 
+internal sealed class SidebarButton : Control
+{
+    private bool _hovered = false;
+    private bool _active = false;
+
+    public bool Active
+    {
+        get { return _active; }
+        set { _active = value; Invalidate(); }
+    }
+
+    public SidebarButton()
+    {
+        DoubleBuffered = true;
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
+        BackColor = Color.Transparent;
+        ForeColor = Color.FromArgb(148, 163, 184);
+        Font = new Font("Segoe UI", 10f, FontStyle.Bold);
+        Cursor = Cursors.Hand;
+    }
+
+    protected override void OnMouseEnter(EventArgs e)
+    {
+        _hovered = true;
+        Invalidate();
+        base.OnMouseEnter(e);
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        _hovered = false;
+        Invalidate();
+        base.OnMouseLeave(e);
+    }
+
+    protected override void OnTextChanged(EventArgs e)
+    {
+        Invalidate();
+        base.OnTextChanged(e);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        e.Graphics.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+        Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
+        if (_active || _hovered)
+        {
+            Color bg = _active ? Color.FromArgb(26, 35, 52) : Color.FromArgb(21, 27, 40);
+            using (GraphicsPath path = UiDraw.RoundRect(rect, 8))
+            using (SolidBrush brush = new SolidBrush(bg))
+            {
+                e.Graphics.FillPath(brush, path);
+                if (_active)
+                {
+                    using (Pen border = new Pen(Color.FromArgb(46, 62, 90), 1f))
+                    {
+                        e.Graphics.DrawPath(border, path);
+                    }
+                }
+            }
+        }
+
+        if (_active)
+        {
+            using (GraphicsPath bar = UiDraw.RoundRect(new Rectangle(2, 8, 4, Height - 16), 2))
+            using (SolidBrush accent = new SolidBrush(Color.FromArgb(6, 182, 212)))
+            {
+                e.Graphics.FillPath(accent, bar);
+            }
+        }
+
+        Color fg = _active ? Color.FromArgb(248, 250, 252) : (_hovered ? Color.FromArgb(226, 232, 240) : Color.FromArgb(148, 163, 184));
+        TextRenderer.DrawText(
+            e.Graphics,
+            Text,
+            Font,
+            new Rectangle(18, 0, Width - 24, Height),
+            fg,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis
+        );
+    }
+}
+
+internal sealed class StarLogoBox : Control
+{
+    private Image _logoImage;
+
+    public StarLogoBox()
+    {
+        DoubleBuffered = true;
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
+        BackColor = Color.Transparent;
+        _logoImage = LoadLogoImage();
+    }
+
+    private static Image LoadLogoImage()
+    {
+        try
+        {
+            using (Stream s = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("StarShifter.png"))
+            {
+                if (s != null)
+                {
+                    using (Image tmp = Image.FromStream(s))
+                    {
+                        return new Bitmap(tmp);
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            string icoPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "StarShifter.ico");
+            if (File.Exists(icoPath))
+            {
+                using (Icon ic = new Icon(icoPath, 64, 64))
+                {
+                    return ic.ToBitmap();
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            using (Icon exeIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath))
+            {
+                if (exeIcon != null)
+                {
+                    return exeIcon.ToBitmap();
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        e.Graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+
+        if (_logoImage != null)
+        {
+            e.Graphics.DrawImage(_logoImage, new Rectangle(0, 0, Width, Height));
+            return;
+        }
+
+        Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
+        using (GraphicsPath bgPath = UiDraw.RoundRect(rect, 7))
+        using (SolidBrush bg = new SolidBrush(Color.FromArgb(18, 24, 38)))
+        using (Pen border = new Pen(Color.FromArgb(44, 58, 84), 1f))
+        {
+            e.Graphics.FillPath(bg, bgPath);
+            e.Graphics.DrawPath(border, bgPath);
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && _logoImage != null)
+        {
+            _logoImage.Dispose();
+            _logoImage = null;
+        }
+        base.Dispose(disposing);
+    }
+}
+
+internal static class DataDirResolver
+{
+    public static string ResolveWritableDirectory()
+    {
+        string exeDir = AppDomain.CurrentDomain.BaseDirectory;
+        if (CanWriteToDirectory(exeDir))
+        {
+            return exeDir;
+        }
+        string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrEmpty(localApp))
+        {
+            string fallback = Path.Combine(localApp, "StarShifter");
+            try
+            {
+                Directory.CreateDirectory(fallback);
+                if (CanWriteToDirectory(fallback))
+                {
+                    return fallback;
+                }
+            }
+            catch
+            {
+            }
+        }
+        return exeDir;
+    }
+
+    private static bool CanWriteToDirectory(string dir)
+    {
+        if (string.IsNullOrEmpty(dir))
+        {
+            return false;
+        }
+        string probe = Path.Combine(dir, ".ss_write_probe_" + Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            using (FileStream fs = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                fs.WriteByte(0x53);
+                fs.Flush(true);
+            }
+            File.Delete(probe);
+            return true;
+        }
+        catch
+        {
+            try { if (File.Exists(probe)) File.Delete(probe); } catch { }
+            return false;
+        }
+    }
+}
+
+internal sealed class LocalAuthStore
+{
+    private const int Pbkdf2Iterations = 100000;
+    private const int SaltBytes = 16;
+    private const int HashBytes = 32;
+    private static readonly Regex UsernameRegex = new Regex("^[A-Za-z0-9_-]{3,32}$");
+    private readonly string _storePath;
+    private readonly string _backupPath;
+    private readonly string _mutexName;
+
+    public LocalAuthStore(string storePath)
+    {
+        _storePath = storePath;
+        _backupPath = storePath + ".bak";
+        using (SHA256 sha = SHA256.Create())
+        {
+            byte[] h = sha.ComputeHash(Encoding.UTF8.GetBytes(storePath.ToLowerInvariant()));
+            _mutexName = "Local\\StarShifterAuth_" + BitConverter.ToString(h, 0, 8).Replace("-", "");
+        }
+    }
+
+    public bool HasAnyUsers()
+    {
+        return LoadUsers().Count > 0;
+    }
+
+    public bool Register(string username, string password, string confirmPassword, out string error)
+    {
+        error = "";
+        string u = (username ?? "").Trim();
+        if (!UsernameRegex.IsMatch(u))
+        {
+            error = "Username must be 3-32 characters (letters, numbers, _ or -).";
+            return false;
+        }
+        if (string.IsNullOrEmpty(password) || password.Length < 6)
+        {
+            error = "Password must be at least 6 characters.";
+            return false;
+        }
+        if (!string.Equals(password, confirmPassword, StringComparison.Ordinal))
+        {
+            error = "Passwords do not match.";
+            return false;
+        }
+
+        using (Mutex mtx = new Mutex(false, _mutexName))
+        {
+            bool acquired = false;
+            try
+            {
+                try { acquired = mtx.WaitOne(5000); }
+                catch (AbandonedMutexException) { acquired = true; }
+
+                if (!acquired)
+                {
+                    error = "Auth store is busy; please try again.";
+                    return false;
+                }
+
+                Dictionary<string, string> records = LoadValidRecords();
+                if (records.ContainsKey(u.ToLowerInvariant()))
+                {
+                    error = "Username already exists. Please log in instead.";
+                    return false;
+                }
+
+                byte[] salt = new byte[SaltBytes];
+                using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
+                {
+                    rng.GetBytes(salt);
+                }
+
+                byte[] hash;
+                using (Rfc2898DeriveBytes pbkdf2 = new Rfc2898DeriveBytes(password, salt, Pbkdf2Iterations))
+                {
+                    hash = pbkdf2.GetBytes(HashBytes);
+                }
+
+                string createdAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+                string body = u + "|" + Pbkdf2Iterations.ToString(CultureInfo.InvariantCulture)
+                    + "|" + Convert.ToBase64String(salt)
+                    + "|" + Convert.ToBase64String(hash)
+                    + "|" + createdAt;
+                string record = body + "|chk:" + ComputeChecksum(body);
+
+                records[u.ToLowerInvariant()] = record;
+                SaveRecordsAtomically(records.Values);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = "Failed saving account: " + ex.Message;
+                return false;
+            }
+            finally
+            {
+                if (acquired)
+                {
+                    try { mtx.ReleaseMutex(); } catch { }
+                }
+            }
+        }
+    }
+
+    public bool Verify(string username, string password, out string canonicalUser, out string error)
+    {
+        canonicalUser = "";
+        error = "";
+        string u = (username ?? "").Trim();
+        if (u.Length == 0 || string.IsNullOrEmpty(password))
+        {
+            error = "Enter both username and password.";
+            return false;
+        }
+
+        Dictionary<string, string[]> users = LoadUsers();
+        string[] parts;
+        if (!users.TryGetValue(u.ToLowerInvariant(), out parts))
+        {
+            error = "Invalid username or password.";
+            return false;
+        }
+
+        try
+        {
+            int iterations = int.Parse(parts[1], CultureInfo.InvariantCulture);
+            byte[] salt = Convert.FromBase64String(parts[2]);
+            byte[] expectedHash = Convert.FromBase64String(parts[3]);
+            byte[] actualHash;
+            using (Rfc2898DeriveBytes pbkdf2 = new Rfc2898DeriveBytes(password, salt, iterations))
+            {
+                actualHash = pbkdf2.GetBytes(expectedHash.Length);
+            }
+
+            if (FixedTimeEquals(expectedHash, actualHash))
+            {
+                canonicalUser = parts[0];
+                return true;
+            }
+        }
+        catch
+        {
+        }
+
+        error = "Invalid username or password.";
+        return false;
+    }
+
+    private void SaveRecordsAtomically(IEnumerable<string> lines)
+    {
+        string dir = Path.GetDirectoryName(_storePath);
+        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        string tempPath = _storePath + ".tmp." + Guid.NewGuid().ToString("N");
+        try
+        {
+            using (FileStream fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (StreamWriter writer = new StreamWriter(fs, new UTF8Encoding(false)))
+            {
+                foreach (string line in lines)
+                {
+                    writer.WriteLine(line);
+                }
+                writer.Flush();
+                fs.Flush(true);
+            }
+
+            if (File.Exists(_storePath))
+            {
+                try
+                {
+                    File.Replace(tempPath, _storePath, _backupPath, true);
+                    return;
+                }
+                catch
+                {
+                    File.Copy(_storePath, _backupPath, true);
+                    File.Delete(_storePath);
+                }
+            }
+            File.Move(tempPath, _storePath);
+        }
+        finally
+        {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+        }
+    }
+
+    private Dictionary<string, string> LoadValidRecords()
+    {
+        Dictionary<string, string> map = ParseRecordsFromFile(_storePath);
+        if (map.Count == 0 && File.Exists(_backupPath))
+        {
+            map = ParseRecordsFromFile(_backupPath);
+            if (map.Count > 0)
+            {
+                try { SaveRecordsAtomically(map.Values); } catch { }
+            }
+        }
+        return map;
+    }
+
+    private Dictionary<string, string[]> LoadUsers()
+    {
+        Dictionary<string, string> valid = LoadValidRecords();
+        Dictionary<string, string[]> result = new Dictionary<string, string[]>();
+        foreach (KeyValuePair<string, string> kv in valid)
+        {
+            result[kv.Key] = kv.Value.Split('|');
+        }
+        return result;
+    }
+
+    private static Dictionary<string, string> ParseRecordsFromFile(string path)
+    {
+        Dictionary<string, string> map = new Dictionary<string, string>();
+        if (!File.Exists(path))
+        {
+            return map;
+        }
+        try
+        {
+            string[] lines = File.ReadAllLines(path, Encoding.UTF8);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                if (line.Length == 0) continue;
+                string[] parts = line.Split('|');
+                if (!IsRecordValid(parts)) continue;
+                map[parts[0].ToLowerInvariant()] = line;
+            }
+        }
+        catch
+        {
+        }
+        return map;
+    }
+
+    private static bool IsRecordValid(string[] parts)
+    {
+        if (parts == null || parts.Length < 5)
+        {
+            return false;
+        }
+        if (!UsernameRegex.IsMatch(parts[0]))
+        {
+            return false;
+        }
+        int iterations;
+        if (!int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out iterations))
+        {
+            return false;
+        }
+        if (iterations < 10000 || iterations > 2000000)
+        {
+            return false;
+        }
+        try
+        {
+            byte[] salt = Convert.FromBase64String(parts[2]);
+            byte[] hash = Convert.FromBase64String(parts[3]);
+            if (salt.Length < 8 || hash.Length < 16)
+            {
+                return false;
+            }
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (parts.Length >= 6 && parts[5].StartsWith("chk:", StringComparison.Ordinal))
+        {
+            string body = parts[0] + "|" + parts[1] + "|" + parts[2] + "|" + parts[3] + "|" + parts[4];
+            string expected = ComputeChecksum(body);
+            string actual = parts[5].Substring(4);
+            if (!string.Equals(expected, actual, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static string ComputeChecksum(string body)
+    {
+        using (SHA256 sha = SHA256.Create())
+        {
+            byte[] h = sha.ComputeHash(Encoding.UTF8.GetBytes(body));
+            return BitConverter.ToString(h, 0, 8).Replace("-", "").ToLowerInvariant();
+        }
+    }
+
+    private static bool FixedTimeEquals(byte[] a, byte[] b)
+    {
+        if (a == null || b == null || a.Length != b.Length)
+        {
+            return false;
+        }
+        int diff = 0;
+        for (int i = 0; i < a.Length; i++)
+        {
+            diff |= a[i] ^ b[i];
+        }
+        return diff == 0;
+    }
+}
+
 internal sealed class MainForm : Form
 {
     [DllImport("dwmapi.dll")]
@@ -785,6 +1467,11 @@ internal sealed class MainForm : Form
     private readonly RNGCryptoServiceProvider _rng = new RNGCryptoServiceProvider();
     private readonly System.Windows.Forms.Timer _loopTimer = new System.Windows.Forms.Timer();
     private readonly string _outputPath;
+    private readonly LocalAuthStore _authStore;
+    private bool _isAuthenticated = false;
+    private bool _authSignUpMode = false;
+    private bool _authPassVisible = false;
+    private string _currentUser = "";
     private int _generatedCount = 0;
     private bool _loopRunning = false;
     private bool _passwordHidden = false;
@@ -792,26 +1479,54 @@ internal sealed class MainForm : Form
     private string _lastPassword = "";
     private DateTime _lastBirthday = new DateTime(2000, 1, 1);
 
+    private Panel _authOverlay;
+    private ModernButton _btnAuthTabLogin;
+    private ModernButton _btnAuthTabSignup;
+    private TextBox _txtAuthUser;
+    private TextBox _txtAuthPass;
+    private TextBox _txtAuthConfirm;
+    private Label _lblAuthConfirm;
+    private ModernCard _wrapAuthConfirm;
+    private ModernButton _btnAuthTogglePass;
+    private ModernButton _btnAuthSubmit;
+    private Label _lblAuthMsg;
+    private Label _lblAuthHint;
+    private Label _lblSignedInUser;
+
     private StatusPill _statusPill;
     private Label _lblCounter;
+    private Label _lblStatus;
+
+    private SidebarButton _navMain;
+    private SidebarButton _navSettings;
+    private SidebarButton _navHistory;
+    private SidebarButton _navAbout;
+
+    private Panel _pageMain;
+    private Panel _pageSettings;
+    private Panel _pageHistory;
+    private Panel _pageAbout;
+
     private TextBox _txtUser;
     private TextBox _txtPass;
     private TextBox _txtBday;
     private TextBox _txtCreated;
     private ModernButton _btnTogglePass;
+    private ModernButton _btnGenerate;
+    private ModernButton _btnLoop;
+    private ModernButton _btnRobloxFill;
+
     private NumericUpDown _numDigits;
     private NumericUpDown _numPassLen;
     private NumericUpDown _numMinYear;
     private NumericUpDown _numMaxYear;
     private NumericUpDown _numDelay;
     private CheckBox _chkSymbols;
-    private ModernButton _btnGenerate;
-    private ModernButton _btnLoop;
-    private ModernButton _btnRobloxFill;
-    private ListBox _lstHistory;
-    private Label _lblStatus;
 
-    private Font _fontTitle;
+    private ListBox _lstHistory;
+
+    private Font _fontBrand;
+    private Font _fontPageTitle;
     private Font _fontSection;
     private Font _fontMono;
     private Font _fontBold;
@@ -820,10 +1535,12 @@ internal sealed class MainForm : Form
     private Font _fontHistMeta;
 
     private static readonly Color BgWindow = Color.FromArgb(14, 17, 23);
-    private static readonly Color BgCard = Color.FromArgb(22, 26, 35);
-    private static readonly Color BgInput = Color.FromArgb(15, 19, 26);
-    private static readonly Color BorderSubtle = Color.FromArgb(42, 49, 64);
-    private static readonly Color FgPrimary = Color.FromArgb(241, 245, 249);
+    private static readonly Color BgHeader = Color.FromArgb(18, 22, 31);
+    private static readonly Color BgSidebar = Color.FromArgb(17, 21, 30);
+    private static readonly Color BgCard = Color.FromArgb(22, 27, 37);
+    private static readonly Color BgInput = Color.FromArgb(14, 18, 26);
+    private static readonly Color BorderSubtle = Color.FromArgb(39, 47, 63);
+    private static readonly Color FgPrimary = Color.FromArgb(248, 250, 252);
     private static readonly Color FgSecondary = Color.FromArgb(148, 163, 184);
     private static readonly Color FgMuted = Color.FromArgb(100, 116, 139);
     private static readonly Color AccentCyan = Color.FromArgb(6, 182, 212);
@@ -836,12 +1553,15 @@ internal sealed class MainForm : Form
 
     public MainForm()
     {
-        _outputPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "starshifterproduct.txt");
+        string dataDir = DataDirResolver.ResolveWritableDirectory();
+        _outputPath = Path.Combine(dataDir, "starshifterproduct.txt");
+        _authStore = new LocalAuthStore(Path.Combine(dataDir, "starshifter_users.dat"));
 
+        AutoScaleMode = AutoScaleMode.None;
         DoubleBuffered = true;
         KeyPreview = true;
         Text = "StarShifter v1.0.0";
-        ClientSize = new Size(804, 566);
+        ClientSize = new Size(860, 560);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
@@ -849,21 +1569,53 @@ internal sealed class MainForm : Form
         ForeColor = FgPrimary;
         Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
 
-        _fontTitle = new Font("Segoe UI", 15f, FontStyle.Bold);
+        LoadAppIcon();
+
+        _fontBrand = new Font("Segoe UI", 14f, FontStyle.Bold);
+        _fontPageTitle = new Font("Segoe UI", 13.5f, FontStyle.Bold);
         _fontSection = new Font("Segoe UI", 8.25f, FontStyle.Bold);
-        _fontMono = new Font("Consolas", 10.5f, FontStyle.Regular);
-        _fontBold = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+        _fontMono = new Font("Consolas", 11f, FontStyle.Regular);
+        _fontBold = new Font("Segoe UI", 9.75f, FontStyle.Bold);
         _fontSmall = new Font("Segoe UI", 8.5f, FontStyle.Regular);
-        _fontHistUser = new Font("Consolas", 9.25f, FontStyle.Bold);
-        _fontHistMeta = new Font("Segoe UI", 8f, FontStyle.Regular);
+        _fontHistUser = new Font("Consolas", 10f, FontStyle.Bold);
+        _fontHistMeta = new Font("Segoe UI", 8.5f, FontStyle.Regular);
 
         BuildUi();
+        BuildAuthOverlay();
+        SelectTab("main");
+        SetAuthMode(!_authStore.HasAnyUsers());
 
         _loopTimer.Tick += delegate { GenerateAndSaveOne(); };
         KeyDown += OnFormKeyDown;
         HandleCreated += delegate { EnableDarkTitleBar(); };
+    }
 
-        GenerateAndSaveOne();
+    private void LoadAppIcon()
+    {
+        try
+        {
+            Icon exeIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+            if (exeIcon != null)
+            {
+                Icon = exeIcon;
+                return;
+            }
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            string icoPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "StarShifter.ico");
+            if (File.Exists(icoPath))
+            {
+                Icon = new Icon(icoPath);
+            }
+        }
+        catch
+        {
+        }
     }
 
     private void EnableDarkTitleBar()
@@ -883,6 +1635,15 @@ internal sealed class MainForm : Form
 
     private void OnFormKeyDown(object sender, KeyEventArgs e)
     {
+        if (!_isAuthenticated)
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                e.SuppressKeyPress = true;
+                SubmitAuth();
+            }
+            return;
+        }
         if (e.Control && e.KeyCode == Keys.G)
         {
             e.SuppressKeyPress = true;
@@ -900,65 +1661,480 @@ internal sealed class MainForm : Form
 
     private void BuildUi()
     {
-        // Header
-        Label title = new Label();
-        title.Text = "StarShifter";
-        title.Font = _fontTitle;
-        title.ForeColor = FgPrimary;
-        title.Location = new Point(20, 14);
-        title.AutoSize = true;
-        Controls.Add(title);
+        // Top Header Bar
+        Panel header = new Panel();
+        header.BackColor = BgHeader;
+        header.Location = new Point(0, 0);
+        header.Size = new Size(860, 58);
+        Controls.Add(header);
+
+        StarLogoBox logo = new StarLogoBox();
+        logo.Location = new Point(18, 14);
+        logo.Size = new Size(30, 30);
+        header.Controls.Add(logo);
+
+        Label brand = new Label();
+        brand.Text = "StarShifter";
+        brand.Font = _fontBrand;
+        brand.ForeColor = FgPrimary;
+        brand.Location = new Point(56, 15);
+        brand.AutoSize = true;
+        header.Controls.Add(brand);
 
         Label authorVer = new Label();
         authorVer.Text = "by Failure  •  version 1.0.0";
         authorVer.Font = _fontSmall;
         authorVer.ForeColor = FgMuted;
-        authorVer.Location = new Point(142, 23);
+        authorVer.Location = new Point(170, 22);
         authorVer.AutoSize = true;
-        Controls.Add(authorVer);
-
-        Label subtitle = new Label();
-        subtitle.Text = "CSPRNG CREDENTIAL GENERATOR  •  ROBLOX INCOGNITO AUTOFILL";
-        subtitle.Font = new Font("Segoe UI", 7.75f, FontStyle.Bold);
-        subtitle.ForeColor = FgMuted;
-        subtitle.Location = new Point(22, 42);
-        subtitle.AutoSize = true;
-        Controls.Add(subtitle);
+        header.Controls.Add(authorVer);
 
         _lblCounter = new Label();
         _lblCounter.Text = "0 SAVED";
         _lblCounter.Font = _fontSection;
         _lblCounter.ForeColor = AccentCyan;
         _lblCounter.TextAlign = ContentAlignment.MiddleRight;
-        _lblCounter.Location = new Point(540, 22);
-        _lblCounter.Size = new Size(112, 24);
-        Controls.Add(_lblCounter);
+        _lblCounter.Location = new Point(606, 17);
+        _lblCounter.Size = new Size(106, 24);
+        header.Controls.Add(_lblCounter);
 
         _statusPill = new StatusPill();
         _statusPill.Text = "READY";
         _statusPill.DotColor = AccentGreen;
-        _statusPill.Location = new Point(662, 21);
-        _statusPill.Size = new Size(122, 26);
-        Controls.Add(_statusPill);
+        _statusPill.Location = new Point(722, 16);
+        _statusPill.Size = new Size(120, 26);
+        header.Controls.Add(_statusPill);
 
-        // Left Column: Active Credential Card
+        Panel headerDivider = new Panel();
+        headerDivider.BackColor = BorderSubtle;
+        headerDivider.Location = new Point(0, 57);
+        headerDivider.Size = new Size(860, 1);
+        header.Controls.Add(headerDivider);
+
+        // Left Sidebar Navigation
+        Panel sidebar = new Panel();
+        sidebar.BackColor = BgSidebar;
+        sidebar.Location = new Point(0, 58);
+        sidebar.Size = new Size(178, 470);
+        Controls.Add(sidebar);
+
+        Label navLabel = new Label();
+        navLabel.Text = "MENU";
+        navLabel.Font = _fontSection;
+        navLabel.ForeColor = FgMuted;
+        navLabel.Location = new Point(20, 18);
+        navLabel.AutoSize = true;
+        sidebar.Controls.Add(navLabel);
+
+        _navMain = MakeNavButton("Main", 44);
+        _navMain.Click += delegate { SelectTab("main"); };
+        sidebar.Controls.Add(_navMain);
+
+        _navSettings = MakeNavButton("Settings", 90);
+        _navSettings.Click += delegate { SelectTab("settings"); };
+        sidebar.Controls.Add(_navSettings);
+
+        _navHistory = MakeNavButton("History", 136);
+        _navHistory.Click += delegate { SelectTab("history"); };
+        sidebar.Controls.Add(_navHistory);
+
+        _navAbout = MakeNavButton("About", 182);
+        _navAbout.Click += delegate { SelectTab("about"); };
+        sidebar.Controls.Add(_navAbout);
+
+        _lblSignedInUser = new Label();
+        _lblSignedInUser.Text = "";
+        _lblSignedInUser.Font = _fontSection;
+        _lblSignedInUser.ForeColor = AccentCyan;
+        _lblSignedInUser.Location = new Point(16, 356);
+        _lblSignedInUser.Size = new Size(146, 18);
+        sidebar.Controls.Add(_lblSignedInUser);
+
+        ModernButton btnLogout = MakeButton("Logout", new Point(14, 380), new Size(150, 32), BtnSurface, _fontSmall);
+        btnLogout.BorderColor = BorderSubtle;
+        btnLogout.CornerRadius = 7;
+        btnLogout.Click += delegate { Logout(); };
+        sidebar.Controls.Add(btnLogout);
+
+        Label sideFooter = new Label();
+        sideFooter.Text = "StarShifter v1.0.0\nby Failure";
+        sideFooter.Font = new Font("Segoe UI", 8f, FontStyle.Regular);
+        sideFooter.ForeColor = FgMuted;
+        sideFooter.Location = new Point(20, 422);
+        sideFooter.Size = new Size(140, 34);
+        sidebar.Controls.Add(sideFooter);
+
+        Panel sideDivider = new Panel();
+        sideDivider.BackColor = BorderSubtle;
+        sideDivider.Location = new Point(177, 0);
+        sideDivider.Size = new Size(1, 470);
+        sidebar.Controls.Add(sideDivider);
+
+        // Right Content Host
+        Panel contentHost = new Panel();
+        contentHost.BackColor = BgWindow;
+        contentHost.Location = new Point(178, 58);
+        contentHost.Size = new Size(682, 470);
+        Controls.Add(contentHost);
+
+        _pageMain = BuildMainPage();
+        _pageSettings = BuildSettingsPage();
+        _pageHistory = BuildHistoryPage();
+        _pageAbout = BuildAboutPage();
+
+        contentHost.Controls.Add(_pageMain);
+        contentHost.Controls.Add(_pageSettings);
+        contentHost.Controls.Add(_pageHistory);
+        contentHost.Controls.Add(_pageAbout);
+
+        // Bottom Status Bar
+        Panel footer = new Panel();
+        footer.BackColor = BgHeader;
+        footer.Location = new Point(0, 528);
+        footer.Size = new Size(860, 32);
+        Controls.Add(footer);
+
+        Panel footerLine = new Panel();
+        footerLine.BackColor = BorderSubtle;
+        footerLine.Location = new Point(0, 0);
+        footerLine.Size = new Size(860, 1);
+        footer.Controls.Add(footerLine);
+
+        _lblStatus = new Label();
+        _lblStatus.Location = new Point(18, 7);
+        _lblStatus.Size = new Size(596, 20);
+        _lblStatus.Font = _fontSmall;
+        _lblStatus.ForeColor = FgSecondary;
+        _lblStatus.Text = "Ready";
+        footer.Controls.Add(_lblStatus);
+
+        Label lblFileTag = new Label();
+        lblFileTag.Location = new Point(620, 7);
+        lblFileTag.Size = new Size(222, 20);
+        lblFileTag.Font = _fontSmall;
+        lblFileTag.ForeColor = FgMuted;
+        lblFileTag.TextAlign = ContentAlignment.TopRight;
+        lblFileTag.Text = "Auto-save: starshifterproduct.txt";
+        footer.Controls.Add(lblFileTag);
+    }
+
+    private void BuildAuthOverlay()
+    {
+        _authOverlay = new Panel();
+        _authOverlay.BackColor = BgWindow;
+        _authOverlay.Location = new Point(0, 0);
+        _authOverlay.Size = new Size(860, 560);
+        Controls.Add(_authOverlay);
+        _authOverlay.BringToFront();
+
+        ModernCard card = new ModernCard();
+        card.FillColor = BgCard;
+        card.BorderColor = BorderSubtle;
+        card.AccentStripColor = AccentCyan;
+        card.CornerRadius = 12;
+        card.Location = new Point(220, 52);
+        card.Size = new Size(420, 456);
+        _authOverlay.Controls.Add(card);
+
+        StarLogoBox logo = new StarLogoBox();
+        logo.Location = new Point(28, 24);
+        logo.Size = new Size(38, 38);
+        card.Controls.Add(logo);
+
+        Label brand = new Label();
+        brand.Text = "StarShifter";
+        brand.Font = new Font("Segoe UI", 16f, FontStyle.Bold);
+        brand.ForeColor = FgPrimary;
+        brand.Location = new Point(76, 20);
+        brand.AutoSize = true;
+        card.Controls.Add(brand);
+
+        Label sub = new Label();
+        sub.Text = "by Failure  •  version 1.0.0";
+        sub.Font = _fontSmall;
+        sub.ForeColor = FgMuted;
+        sub.Location = new Point(78, 49);
+        sub.AutoSize = true;
+        card.Controls.Add(sub);
+
+        _btnAuthTabLogin = MakeButton("Login", new Point(28, 82), new Size(178, 34), AccentBlue, _fontBold);
+        _btnAuthTabLogin.CornerRadius = 7;
+        _btnAuthTabLogin.Click += delegate { SetAuthMode(false); };
+        card.Controls.Add(_btnAuthTabLogin);
+
+        _btnAuthTabSignup = MakeButton("Sign Up", new Point(214, 82), new Size(178, 34), BtnSurface, _fontBold);
+        _btnAuthTabSignup.CornerRadius = 7;
+        _btnAuthTabSignup.Click += delegate { SetAuthMode(true); };
+        card.Controls.Add(_btnAuthTabSignup);
+
+        _lblAuthHint = new Label();
+        _lblAuthHint.Font = _fontSmall;
+        _lblAuthHint.ForeColor = FgSecondary;
+        _lblAuthHint.Location = new Point(28, 126);
+        _lblAuthHint.Size = new Size(364, 20);
+        card.Controls.Add(_lblAuthHint);
+
+        Label lblUser = new Label();
+        lblUser.Text = "Username";
+        lblUser.Font = _fontSmall;
+        lblUser.ForeColor = FgSecondary;
+        lblUser.Location = new Point(28, 152);
+        lblUser.AutoSize = true;
+        card.Controls.Add(lblUser);
+
+        ModernCard wrapUser = new ModernCard();
+        wrapUser.FillColor = BgInput;
+        wrapUser.BorderColor = BorderSubtle;
+        wrapUser.CornerRadius = 7;
+        wrapUser.Location = new Point(28, 172);
+        wrapUser.Size = new Size(364, 36);
+        card.Controls.Add(wrapUser);
+
+        _txtAuthUser = new TextBox();
+        _txtAuthUser.BackColor = BgInput;
+        _txtAuthUser.ForeColor = FgPrimary;
+        _txtAuthUser.BorderStyle = BorderStyle.None;
+        _txtAuthUser.Font = _fontMono;
+        _txtAuthUser.Location = new Point(12, 9);
+        _txtAuthUser.Size = new Size(340, 20);
+        wrapUser.Controls.Add(_txtAuthUser);
+
+        Label lblPass = new Label();
+        lblPass.Text = "Password";
+        lblPass.Font = _fontSmall;
+        lblPass.ForeColor = FgSecondary;
+        lblPass.Location = new Point(28, 218);
+        lblPass.AutoSize = true;
+        card.Controls.Add(lblPass);
+
+        ModernCard wrapPass = new ModernCard();
+        wrapPass.FillColor = BgInput;
+        wrapPass.BorderColor = BorderSubtle;
+        wrapPass.CornerRadius = 7;
+        wrapPass.Location = new Point(28, 238);
+        wrapPass.Size = new Size(294, 36);
+        card.Controls.Add(wrapPass);
+
+        _txtAuthPass = new TextBox();
+        _txtAuthPass.BackColor = BgInput;
+        _txtAuthPass.ForeColor = FgPrimary;
+        _txtAuthPass.BorderStyle = BorderStyle.None;
+        _txtAuthPass.Font = _fontMono;
+        _txtAuthPass.UseSystemPasswordChar = true;
+        _txtAuthPass.Location = new Point(12, 9);
+        _txtAuthPass.Size = new Size(270, 20);
+        wrapPass.Controls.Add(_txtAuthPass);
+
+        _btnAuthTogglePass = MakeButton("Show", new Point(330, 238), new Size(62, 36), BtnSurface, _fontSmall);
+        _btnAuthTogglePass.BorderColor = BorderSubtle;
+        _btnAuthTogglePass.CornerRadius = 7;
+        _btnAuthTogglePass.Click += delegate
+        {
+            _authPassVisible = !_authPassVisible;
+            _txtAuthPass.UseSystemPasswordChar = !_authPassVisible;
+            _txtAuthConfirm.UseSystemPasswordChar = !_authPassVisible;
+            _btnAuthTogglePass.Text = _authPassVisible ? "Hide" : "Show";
+        };
+        card.Controls.Add(_btnAuthTogglePass);
+
+        _lblAuthConfirm = new Label();
+        _lblAuthConfirm.Text = "Confirm Password";
+        _lblAuthConfirm.Font = _fontSmall;
+        _lblAuthConfirm.ForeColor = FgSecondary;
+        _lblAuthConfirm.Location = new Point(28, 284);
+        _lblAuthConfirm.AutoSize = true;
+        card.Controls.Add(_lblAuthConfirm);
+
+        _wrapAuthConfirm = new ModernCard();
+        _wrapAuthConfirm.FillColor = BgInput;
+        _wrapAuthConfirm.BorderColor = BorderSubtle;
+        _wrapAuthConfirm.CornerRadius = 7;
+        _wrapAuthConfirm.Location = new Point(28, 304);
+        _wrapAuthConfirm.Size = new Size(364, 36);
+        card.Controls.Add(_wrapAuthConfirm);
+
+        _txtAuthConfirm = new TextBox();
+        _txtAuthConfirm.BackColor = BgInput;
+        _txtAuthConfirm.ForeColor = FgPrimary;
+        _txtAuthConfirm.BorderStyle = BorderStyle.None;
+        _txtAuthConfirm.Font = _fontMono;
+        _txtAuthConfirm.UseSystemPasswordChar = true;
+        _txtAuthConfirm.Location = new Point(12, 9);
+        _txtAuthConfirm.Size = new Size(340, 20);
+        _wrapAuthConfirm.Controls.Add(_txtAuthConfirm);
+
+        _lblAuthMsg = new Label();
+        _lblAuthMsg.Font = _fontSmall;
+        _lblAuthMsg.ForeColor = AccentRed;
+        _lblAuthMsg.Location = new Point(28, 350);
+        _lblAuthMsg.Size = new Size(364, 32);
+        card.Controls.Add(_lblAuthMsg);
+
+        _btnAuthSubmit = MakeButton("Login", new Point(28, 388), new Size(364, 42), AccentBlue, _fontBold);
+        _btnAuthSubmit.CornerRadius = 8;
+        _btnAuthSubmit.Click += delegate { SubmitAuth(); };
+        card.Controls.Add(_btnAuthSubmit);
+    }
+
+    private void SetAuthMode(bool signUpMode)
+    {
+        _authSignUpMode = signUpMode;
+        _lblAuthMsg.Text = "";
+        _lblAuthConfirm.Visible = signUpMode;
+        _wrapAuthConfirm.Visible = signUpMode;
+
+        if (signUpMode)
+        {
+            _btnAuthTabSignup.FillColor = AccentIndigo;
+            _btnAuthTabSignup.BorderColor = Color.Empty;
+            _btnAuthTabLogin.FillColor = BtnSurface;
+            _btnAuthTabLogin.BorderColor = BorderSubtle;
+            _btnAuthSubmit.Text = "Create Account";
+            _btnAuthSubmit.FillColor = AccentIndigo;
+            _lblAuthHint.Text = _authStore.HasAnyUsers()
+                ? "Create a new local StarShifter account."
+                : "First time here? Create your local StarShifter account.";
+        }
+        else
+        {
+            _btnAuthTabLogin.FillColor = AccentBlue;
+            _btnAuthTabLogin.BorderColor = Color.Empty;
+            _btnAuthTabSignup.FillColor = BtnSurface;
+            _btnAuthTabSignup.BorderColor = BorderSubtle;
+            _btnAuthSubmit.Text = "Login";
+            _btnAuthSubmit.FillColor = AccentBlue;
+            _lblAuthHint.Text = "Sign in to access StarShifter.";
+        }
+    }
+
+    private void SubmitAuth()
+    {
+        string user = _txtAuthUser.Text;
+        string pass = _txtAuthPass.Text;
+        string err;
+
+        if (_authSignUpMode)
+        {
+            string confirm = _txtAuthConfirm.Text;
+            if (!_authStore.Register(user, pass, confirm, out err))
+            {
+                _lblAuthMsg.ForeColor = AccentRed;
+                _lblAuthMsg.Text = err;
+                return;
+            }
+            CompleteLogin(user.Trim());
+        }
+        else
+        {
+            string canonicalUser;
+            if (!_authStore.Verify(user, pass, out canonicalUser, out err))
+            {
+                _lblAuthMsg.ForeColor = AccentRed;
+                _lblAuthMsg.Text = err;
+                return;
+            }
+            CompleteLogin(canonicalUser);
+        }
+    }
+
+    private void CompleteLogin(string username)
+    {
+        _isAuthenticated = true;
+        _currentUser = username;
+        _txtAuthPass.Text = "";
+        _txtAuthConfirm.Text = "";
+        _lblAuthMsg.Text = "";
+        _lblSignedInUser.Text = "User: " + _currentUser;
+        _authOverlay.Visible = false;
+        SelectTab("main");
+
+        if (_generatedCount == 0)
+        {
+            GenerateAndSaveOne();
+        }
+        else
+        {
+            _lblStatus.Text = "Signed in as " + _currentUser;
+        }
+    }
+
+    private void Logout()
+    {
+        if (_loopRunning)
+        {
+            StopLoop();
+        }
+        _isAuthenticated = false;
+        _currentUser = "";
+        _lblSignedInUser.Text = "";
+        _txtAuthPass.Text = "";
+        _txtAuthConfirm.Text = "";
+        SetAuthMode(false);
+        _authOverlay.Visible = true;
+        _authOverlay.BringToFront();
+        _txtAuthUser.Focus();
+    }
+
+    private SidebarButton MakeNavButton(string text, int y)
+    {
+        SidebarButton btn = new SidebarButton();
+        btn.Text = text;
+        btn.Location = new Point(12, y);
+        btn.Size = new Size(154, 38);
+        return btn;
+    }
+
+    private Panel CreatePagePanel()
+    {
+        Panel p = new Panel();
+        p.BackColor = BgWindow;
+        p.Location = new Point(0, 0);
+        p.Size = new Size(682, 470);
+        p.Visible = false;
+        return p;
+    }
+
+    private void AddPageHeader(Panel page, string titleText, string subText)
+    {
+        Label title = new Label();
+        title.Text = titleText;
+        title.Font = _fontPageTitle;
+        title.ForeColor = FgPrimary;
+        title.Location = new Point(24, 18);
+        title.AutoSize = true;
+        page.Controls.Add(title);
+
+        Label sub = new Label();
+        sub.Text = subText;
+        sub.Font = _fontSmall;
+        sub.ForeColor = FgSecondary;
+        sub.Location = new Point(25, 44);
+        sub.AutoSize = true;
+        page.Controls.Add(sub);
+    }
+
+    private Panel BuildMainPage()
+    {
+        Panel page = CreatePagePanel();
+        AddPageHeader(page, "Main", "Generate CSPRNG credentials and autofill Roblox signup in incognito Chrome");
+
         ModernCard credCard = new ModernCard();
         credCard.FillColor = BgCard;
         credCard.BorderColor = BorderSubtle;
         credCard.AccentStripColor = AccentCyan;
-        credCard.Location = new Point(20, 68);
-        credCard.Size = new Size(476, 216);
-        Controls.Add(credCard);
+        credCard.Location = new Point(24, 76);
+        credCard.Size = new Size(634, 246);
+        page.Controls.Add(credCard);
 
         Label credHeader = new Label();
         credHeader.Text = "ACTIVE CREDENTIAL";
         credHeader.Font = _fontSection;
         credHeader.ForeColor = FgSecondary;
-        credHeader.Location = new Point(18, 14);
+        credHeader.Location = new Point(20, 16);
         credHeader.AutoSize = true;
         credCard.Controls.Add(credHeader);
 
-        ModernButton btnCopyAll = MakeButton("Copy All", new Point(386, 10), new Size(76, 24), BtnSurface, _fontSmall);
+        ModernButton btnCopyAll = MakeButton("Copy All", new Point(536, 12), new Size(82, 26), BtnSurface, _fontSmall);
         btnCopyAll.BorderColor = BorderSubtle;
         btnCopyAll.CornerRadius = 6;
         btnCopyAll.Click += delegate
@@ -968,95 +2144,153 @@ internal sealed class MainForm : Form
         };
         credCard.Controls.Add(btnCopyAll);
 
-        _txtUser = AddFieldRow(credCard, "Username", 44, true, false);
-        _txtPass = AddFieldRow(credCard, "Password", 86, true, true);
-        _txtBday = AddFieldRow(credCard, "Birthday", 128, true, false);
-        _txtCreated = AddFieldRow(credCard, "Generated", 170, false, false);
+        _txtUser = AddFieldRow(credCard, "Username", 50, true, false);
+        _txtPass = AddFieldRow(credCard, "Password", 98, true, true);
+        _txtBday = AddFieldRow(credCard, "Birthday", 146, true, false);
+        _txtCreated = AddFieldRow(credCard, "Generated", 194, false, false);
 
-        // Left Column: Primary Actions
-        _btnGenerate = MakeButton("Generate New   (Ctrl+G)", new Point(20, 296), new Size(232, 38), AccentBlue, _fontBold);
+        _btnGenerate = MakeButton("Generate New   (Ctrl+G)", new Point(24, 338), new Size(310, 44), AccentBlue, _fontBold);
         _btnGenerate.Click += delegate { GenerateAndSaveOne(); };
-        Controls.Add(_btnGenerate);
+        page.Controls.Add(_btnGenerate);
 
-        _btnLoop = MakeButton("Start Auto-Loop", new Point(264, 296), new Size(232, 38), AccentGreen, _fontBold);
+        _btnLoop = MakeButton("Start Auto-Loop", new Point(348, 338), new Size(310, 44), AccentGreen, _fontBold);
         _btnLoop.Click += delegate { ToggleLoop(); };
-        Controls.Add(_btnLoop);
+        page.Controls.Add(_btnLoop);
 
-        _btnRobloxFill = MakeButton("Open Incognito Chrome & Fill Roblox Signup   (Ctrl+R)", new Point(20, 344), new Size(476, 40), AccentIndigo, _fontBold);
+        _btnRobloxFill = MakeButton("Open Incognito Chrome & Fill Roblox Signup   (Ctrl+R)", new Point(24, 394), new Size(634, 46), AccentIndigo, _fontBold);
         _btnRobloxFill.Click += delegate { OpenRobloxSignup(); };
-        Controls.Add(_btnRobloxFill);
+        page.Controls.Add(_btnRobloxFill);
 
-        // Left Column: Settings Card
+        return page;
+    }
+
+    private Panel BuildSettingsPage()
+    {
+        Panel page = CreatePagePanel();
+        AddPageHeader(page, "Settings", "Adjust username, password, birthday range, and auto-loop delay");
+
         ModernCard optCard = new ModernCard();
         optCard.FillColor = BgCard;
         optCard.BorderColor = BorderSubtle;
-        optCard.Location = new Point(20, 396);
-        optCard.Size = new Size(476, 124);
-        Controls.Add(optCard);
+        optCard.Location = new Point(24, 76);
+        optCard.Size = new Size(634, 210);
+        page.Controls.Add(optCard);
 
         Label optHeader = new Label();
-        optHeader.Text = "GENERATOR OPTIONS";
+        optHeader.Text = "GENERATOR RULES";
         optHeader.Font = _fontSection;
         optHeader.ForeColor = FgSecondary;
-        optHeader.Location = new Point(16, 12);
+        optHeader.Location = new Point(20, 16);
         optHeader.AutoSize = true;
         optCard.Controls.Add(optHeader);
 
-        _numDigits = AddNumeric(optCard, "Digits", 16, 36, 0, 8, 4, 0, 78);
-        _numPassLen = AddNumeric(optCard, "Pass Len", 106, 36, 4, 64, 16, 0, 78);
-        _numMinYear = AddNumeric(optCard, "Min Year", 196, 36, 1900, 2100, 1996, 0, 82);
-        _numMaxYear = AddNumeric(optCard, "Max Year", 290, 36, 1900, 2100, 2003, 0, 82);
-        _numDelay = AddNumeric(optCard, "Delay (s)", 384, 36, 0.1m, 60m, 1.0m, 1, 76);
+        _numDigits = AddNumeric(optCard, "Username Digits (0-8)", 20, 46, 0, 8, 4, 0, 176);
+        _numPassLen = AddNumeric(optCard, "Password Length (4-64)", 228, 46, 4, 64, 16, 0, 176);
+        _numDelay = AddNumeric(optCard, "Auto-Loop Delay (s)", 436, 46, 0.1m, 60m, 1.0m, 1, 176);
+
+        _numMinYear = AddNumeric(optCard, "Min Birthday Year", 20, 110, 1900, 2100, 1996, 0, 176);
+        _numMaxYear = AddNumeric(optCard, "Max Birthday Year", 228, 110, 1900, 2100, 2003, 0, 176);
 
         _chkSymbols = new CheckBox();
         _chkSymbols.Text = "Include symbols (!@#$&) in generated passwords";
         _chkSymbols.Checked = true;
         _chkSymbols.ForeColor = FgPrimary;
-        _chkSymbols.Font = _fontSmall;
+        _chkSymbols.Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
         _chkSymbols.AutoSize = true;
-        _chkSymbols.Location = new Point(16, 90);
+        _chkSymbols.Location = new Point(20, 172);
         optCard.Controls.Add(_chkSymbols);
 
-        // Right Column: Session History Card
-        ModernCard histCard = new ModernCard();
-        histCard.FillColor = BgCard;
-        histCard.BorderColor = BorderSubtle;
-        histCard.Location = new Point(508, 68);
-        histCard.Size = new Size(276, 452);
-        Controls.Add(histCard);
+        ModernCard fileCard = new ModernCard();
+        fileCard.FillColor = BgCard;
+        fileCard.BorderColor = BorderSubtle;
+        fileCard.Location = new Point(24, 302);
+        fileCard.Size = new Size(634, 110);
+        page.Controls.Add(fileCard);
 
-        Label histHeader = new Label();
-        histHeader.Text = "SESSION HISTORY";
-        histHeader.Font = _fontSection;
-        histHeader.ForeColor = FgSecondary;
-        histHeader.Location = new Point(14, 14);
-        histHeader.AutoSize = true;
-        histCard.Controls.Add(histHeader);
+        Label fileHeader = new Label();
+        fileHeader.Text = "OUTPUT FILE";
+        fileHeader.Font = _fontSection;
+        fileHeader.ForeColor = FgSecondary;
+        fileHeader.Location = new Point(20, 16);
+        fileHeader.AutoSize = true;
+        fileCard.Controls.Add(fileHeader);
 
-        ModernButton btnOpenFile = MakeButton("Open File", new Point(136, 10), new Size(68, 24), BtnSurface, _fontSmall);
+        ModernCard pathWrap = new ModernCard();
+        pathWrap.FillColor = BgInput;
+        pathWrap.BorderColor = BorderSubtle;
+        pathWrap.CornerRadius = 6;
+        pathWrap.Location = new Point(20, 46);
+        pathWrap.Size = new Size(476, 36);
+        fileCard.Controls.Add(pathWrap);
+
+        TextBox txtPath = new TextBox();
+        txtPath.ReadOnly = true;
+        txtPath.BackColor = BgInput;
+        txtPath.ForeColor = FgSecondary;
+        txtPath.BorderStyle = BorderStyle.None;
+        txtPath.Font = new Font("Consolas", 9.5f, FontStyle.Regular);
+        txtPath.Text = _outputPath;
+        txtPath.Location = new Point(10, 9);
+        txtPath.Size = new Size(456, 19);
+        pathWrap.Controls.Add(txtPath);
+
+        ModernButton btnOpenOut = MakeButton("Open File", new Point(508, 46), new Size(106, 36), BtnSurface, _fontBold);
+        btnOpenOut.BorderColor = BorderSubtle;
+        btnOpenOut.Click += delegate { OpenOutputFile(); };
+        fileCard.Controls.Add(btnOpenOut);
+
+        return page;
+    }
+
+    private Panel BuildHistoryPage()
+    {
+        Panel page = CreatePagePanel();
+        AddPageHeader(page, "History", "Double-click any saved credential below to copy the full line");
+
+        ModernButton btnCopySel = MakeButton("Copy Selected", new Point(366, 26), new Size(116, 32), AccentBlue, _fontSmall);
+        btnCopySel.CornerRadius = 6;
+        btnCopySel.Click += delegate
+        {
+            HistoryEntry entry = _lstHistory.SelectedItem as HistoryEntry;
+            if (entry != null)
+            {
+                CopyToClipboard(entry.FullLine, "Copied history line for " + entry.Username);
+            }
+        };
+        page.Controls.Add(btnCopySel);
+
+        ModernButton btnOpenFile = MakeButton("Open File", new Point(490, 26), new Size(86, 32), BtnSurface, _fontSmall);
         btnOpenFile.BorderColor = BorderSubtle;
         btnOpenFile.CornerRadius = 6;
         btnOpenFile.Click += delegate { OpenOutputFile(); };
-        histCard.Controls.Add(btnOpenFile);
+        page.Controls.Add(btnOpenFile);
 
-        ModernButton btnClearHist = MakeButton("Clear", new Point(210, 10), new Size(52, 24), BtnSurface, _fontSmall);
+        ModernButton btnClearHist = MakeButton("Clear", new Point(584, 26), new Size(74, 32), BtnSurface, _fontSmall);
         btnClearHist.BorderColor = BorderSubtle;
         btnClearHist.CornerRadius = 6;
         btnClearHist.Click += delegate
         {
             _lstHistory.Items.Clear();
+            UpdateHistoryNavLabel();
             _lblStatus.Text = "Session history cleared (starshifterproduct.txt kept intact)";
         };
-        histCard.Controls.Add(btnClearHist);
+        page.Controls.Add(btnClearHist);
+
+        ModernCard histCard = new ModernCard();
+        histCard.FillColor = BgCard;
+        histCard.BorderColor = BorderSubtle;
+        histCard.Location = new Point(24, 76);
+        histCard.Size = new Size(634, 368);
+        page.Controls.Add(histCard);
 
         _lstHistory = new ListBox();
-        _lstHistory.Location = new Point(12, 44);
-        _lstHistory.Size = new Size(252, 376);
+        _lstHistory.Location = new Point(12, 12);
+        _lstHistory.Size = new Size(610, 344);
         _lstHistory.BackColor = BgInput;
         _lstHistory.ForeColor = FgPrimary;
         _lstHistory.BorderStyle = BorderStyle.None;
         _lstHistory.DrawMode = DrawMode.OwnerDrawFixed;
-        _lstHistory.ItemHeight = 40;
+        _lstHistory.ItemHeight = 46;
         _lstHistory.IntegralHeight = false;
         _lstHistory.DrawItem += DrawHistoryItem;
         _lstHistory.DoubleClick += delegate
@@ -1069,43 +2303,73 @@ internal sealed class MainForm : Form
         };
         histCard.Controls.Add(_lstHistory);
 
-        Label histHint = new Label();
-        histHint.Text = "Double-click any entry to copy full line";
-        histHint.Font = new Font("Segoe UI", 7.75f, FontStyle.Regular);
-        histHint.ForeColor = FgMuted;
-        histHint.Location = new Point(14, 426);
-        histHint.AutoSize = true;
-        histCard.Controls.Add(histHint);
+        return page;
+    }
 
-        // Footer Bar
-        Panel footer = new Panel();
-        footer.BackColor = Color.FromArgb(18, 21, 29);
-        footer.Location = new Point(0, 532);
-        footer.Size = new Size(804, 34);
-        Controls.Add(footer);
+    private Panel BuildAboutPage()
+    {
+        Panel page = CreatePagePanel();
+        AddPageHeader(page, "About", "StarShifter utility details and keyboard shortcuts");
 
-        Panel footerLine = new Panel();
-        footerLine.BackColor = BorderSubtle;
-        footerLine.Location = new Point(0, 0);
-        footerLine.Size = new Size(804, 1);
-        footer.Controls.Add(footerLine);
+        ModernCard infoCard = new ModernCard();
+        infoCard.FillColor = BgCard;
+        infoCard.BorderColor = BorderSubtle;
+        infoCard.AccentStripColor = AccentIndigo;
+        infoCard.Location = new Point(24, 76);
+        infoCard.Size = new Size(634, 300);
+        page.Controls.Add(infoCard);
 
-        _lblStatus = new Label();
-        _lblStatus.Location = new Point(20, 8);
-        _lblStatus.Size = new Size(540, 20);
-        _lblStatus.Font = _fontSmall;
-        _lblStatus.ForeColor = FgSecondary;
-        _lblStatus.Text = "Ready";
-        footer.Controls.Add(_lblStatus);
+        Label appName = new Label();
+        appName.Text = "StarShifter";
+        appName.Font = new Font("Segoe UI", 16f, FontStyle.Bold);
+        appName.ForeColor = FgPrimary;
+        appName.Location = new Point(24, 20);
+        appName.AutoSize = true;
+        infoCard.Controls.Add(appName);
 
-        Label lblFileTag = new Label();
-        lblFileTag.Location = new Point(564, 8);
-        lblFileTag.Size = new Size(220, 20);
-        lblFileTag.Font = _fontSmall;
-        lblFileTag.ForeColor = FgMuted;
-        lblFileTag.TextAlign = ContentAlignment.TopRight;
-        lblFileTag.Text = "Auto-save: starshifterproduct.txt";
-        footer.Controls.Add(lblFileTag);
+        Label appMeta = new Label();
+        appMeta.Text = "by Failure version 1.0.0";
+        appMeta.Font = _fontBold;
+        appMeta.ForeColor = AccentCyan;
+        appMeta.Location = new Point(26, 52);
+        appMeta.AutoSize = true;
+        infoCard.Controls.Add(appMeta);
+
+        Label details = new Label();
+        details.Text =
+            "This is an app that help you create account to play Roblox! Generate username and password automatically!\n"
+            + "• Auto-saves every generated account into starshifterproduct.txt\n"
+            + "• Auto Fill in Incognito Chrome CDP autofill\n"
+            + "• Save your times in creating account!\n\n"
+            + "Shortcuts:\n"
+            + "   Ctrl + G    Generate and save a new credential\n"
+            + "   Ctrl + R    Open incognito Chrome and fill Roblox signup";
+        details.Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
+        details.ForeColor = FgSecondary;
+        details.Location = new Point(26, 86);
+        details.Size = new Size(584, 196);
+        infoCard.Controls.Add(details);
+
+        return page;
+    }
+
+    private void SelectTab(string tab)
+    {
+        _navMain.Active = (tab == "main");
+        _navSettings.Active = (tab == "settings");
+        _navHistory.Active = (tab == "history");
+        _navAbout.Active = (tab == "about");
+
+        _pageMain.Visible = (tab == "main");
+        _pageSettings.Visible = (tab == "settings");
+        _pageHistory.Visible = (tab == "history");
+        _pageAbout.Visible = (tab == "about");
+    }
+
+    private void UpdateHistoryNavLabel()
+    {
+        int count = _lstHistory.Items.Count;
+        _navHistory.Text = count > 0 ? ("History (" + count.ToString(CultureInfo.InvariantCulture) + ")") : "History";
     }
 
     private void DrawHistoryItem(object sender, DrawItemEventArgs e)
@@ -1121,7 +2385,7 @@ internal sealed class MainForm : Form
         }
 
         bool selected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
-        Color rowBg = selected ? Color.FromArgb(37, 47, 72) : (e.Index % 2 == 0 ? BgInput : Color.FromArgb(18, 22, 30));
+        Color rowBg = selected ? Color.FromArgb(32, 44, 68) : (e.Index % 2 == 0 ? BgInput : Color.FromArgb(18, 22, 31));
 
         using (SolidBrush bg = new SolidBrush(rowBg))
         {
@@ -1132,39 +2396,39 @@ internal sealed class MainForm : Form
         {
             using (SolidBrush bar = new SolidBrush(AccentCyan))
             {
-                e.Graphics.FillRectangle(bar, e.Bounds.X, e.Bounds.Y + 4, 3, e.Bounds.Height - 8);
+                e.Graphics.FillRectangle(bar, e.Bounds.X, e.Bounds.Y + 6, 3, e.Bounds.Height - 12);
             }
         }
 
         using (Pen sep = new Pen(Color.FromArgb(28, 34, 46), 1f))
         {
-            e.Graphics.DrawLine(sep, e.Bounds.X + 8, e.Bounds.Bottom - 1, e.Bounds.Right - 8, e.Bounds.Bottom - 1);
+            e.Graphics.DrawLine(sep, e.Bounds.X + 10, e.Bounds.Bottom - 1, e.Bounds.Right - 10, e.Bounds.Bottom - 1);
         }
 
-        Rectangle userRect = new Rectangle(e.Bounds.X + 10, e.Bounds.Y + 4, e.Bounds.Width - 16, 18);
-        Rectangle metaRect = new Rectangle(e.Bounds.X + 10, e.Bounds.Y + 21, e.Bounds.Width - 16, 15);
+        Rectangle userRect = new Rectangle(e.Bounds.X + 14, e.Bounds.Y + 6, e.Bounds.Width - 28, 20);
+        Rectangle metaRect = new Rectangle(e.Bounds.X + 14, e.Bounds.Y + 25, e.Bounds.Width - 28, 16);
 
         TextRenderer.DrawText(e.Graphics, entry.Username, _fontHistUser, userRect, FgPrimary, TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
-        TextRenderer.DrawText(e.Graphics, entry.Meta, _fontHistMeta, metaRect, FgMuted, TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+        TextRenderer.DrawText(e.Graphics, entry.Meta, _fontHistMeta, metaRect, FgSecondary, TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
     }
 
     private TextBox AddFieldRow(Control parent, string labelText, int y, bool withCopy, bool withHideToggle)
     {
         Label lbl = new Label();
         lbl.Text = labelText;
-        lbl.Font = _fontSmall;
+        lbl.Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
         lbl.ForeColor = FgSecondary;
-        lbl.Location = new Point(18, y + 6);
-        lbl.Size = new Size(74, 20);
+        lbl.Location = new Point(20, y + 7);
+        lbl.Size = new Size(86, 22);
         parent.Controls.Add(lbl);
 
-        int boxWidth = withHideToggle ? 244 : (withCopy ? 302 : 366);
+        int boxWidth = withHideToggle ? 360 : (withCopy ? 430 : 506);
         ModernCard inputWrap = new ModernCard();
         inputWrap.FillColor = BgInput;
         inputWrap.BorderColor = BorderSubtle;
-        inputWrap.CornerRadius = 6;
-        inputWrap.Location = new Point(96, y);
-        inputWrap.Size = new Size(boxWidth, 30);
+        inputWrap.CornerRadius = 7;
+        inputWrap.Location = new Point(112, y);
+        inputWrap.Size = new Size(boxWidth, 34);
         parent.Controls.Add(inputWrap);
 
         TextBox tb = new TextBox();
@@ -1173,15 +2437,15 @@ internal sealed class MainForm : Form
         tb.ForeColor = FgPrimary;
         tb.BorderStyle = BorderStyle.None;
         tb.Font = _fontMono;
-        tb.Location = new Point(10, 6);
-        tb.Size = new Size(boxWidth - 20, 19);
+        tb.Location = new Point(12, 8);
+        tb.Size = new Size(boxWidth - 24, 20);
         inputWrap.Controls.Add(tb);
 
         if (withHideToggle)
         {
-            _btnTogglePass = MakeButton("Hide", new Point(346, y), new Size(52, 30), BtnSurface, _fontSmall);
+            _btnTogglePass = MakeButton("Hide", new Point(480, y), new Size(62, 34), BtnSurface, _fontSmall);
             _btnTogglePass.BorderColor = BorderSubtle;
-            _btnTogglePass.CornerRadius = 6;
+            _btnTogglePass.CornerRadius = 7;
             _btnTogglePass.Click += delegate
             {
                 _passwordHidden = !_passwordHidden;
@@ -1193,9 +2457,9 @@ internal sealed class MainForm : Form
 
         if (withCopy)
         {
-            ModernButton copyBtn = MakeButton("Copy", new Point(404, y), new Size(58, 30), BtnSurface, _fontSmall);
+            ModernButton copyBtn = MakeButton("Copy", new Point(550, y), new Size(68, 34), BtnSurface, _fontSmall);
             copyBtn.BorderColor = BorderSubtle;
-            copyBtn.CornerRadius = 6;
+            copyBtn.CornerRadius = 7;
             copyBtn.Click += delegate
             {
                 string val = withHideToggle ? _lastPassword : tb.Text;
@@ -1227,8 +2491,8 @@ internal sealed class MainForm : Form
         num.ForeColor = FgPrimary;
         num.BorderStyle = BorderStyle.FixedSingle;
         num.Font = _fontMono;
-        num.Location = new Point(x, y + 19);
-        num.Size = new Size(width, 25);
+        num.Location = new Point(x, y + 22);
+        num.Size = new Size(width, 28);
         parent.Controls.Add(num);
         return num;
     }
@@ -1287,10 +2551,37 @@ internal sealed class MainForm : Form
 
         try
         {
+            string outDir = Path.GetDirectoryName(_outputPath);
+            if (!string.IsNullOrEmpty(outDir) && !Directory.Exists(outDir))
+            {
+                Directory.CreateDirectory(outDir);
+            }
+
+            bool needsLeadingNewline = false;
+            if (File.Exists(_outputPath))
+            {
+                FileInfo fi = new FileInfo(_outputPath);
+                if (fi.Length > 0)
+                {
+                    using (FileStream checkFs = new FileStream(_outputPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    {
+                        checkFs.Seek(-1, SeekOrigin.End);
+                        int lastByte = checkFs.ReadByte();
+                        needsLeadingNewline = (lastByte != '\n' && lastByte != '\r');
+                    }
+                }
+            }
+
             using (FileStream fs = new FileStream(_outputPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
             using (StreamWriter writer = new StreamWriter(fs, new UTF8Encoding(false)))
             {
+                if (needsLeadingNewline)
+                {
+                    writer.WriteLine();
+                }
                 writer.WriteLine(line);
+                writer.Flush();
+                fs.Flush(true);
             }
         }
         catch (Exception ex)
@@ -1312,12 +2603,13 @@ internal sealed class MainForm : Form
         _txtCreated.Text = createdAt;
         _lblCounter.Text = _generatedCount.ToString(CultureInfo.InvariantCulture) + " SAVED";
 
-        string meta = isoBday + "  •  " + DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+        string meta = "Birthday: " + isoBday + "   •   Created: " + createdAt;
         _lstHistory.Items.Insert(0, new HistoryEntry(line, username, meta));
         if (_lstHistory.Items.Count > 200)
         {
             _lstHistory.Items.RemoveAt(_lstHistory.Items.Count - 1);
         }
+        UpdateHistoryNavLabel();
 
         _lblStatus.Text = "Saved #" + _generatedCount + " -> " + _outputPath;
     }
@@ -1417,7 +2709,8 @@ internal sealed class MainForm : Form
             _loopTimer.Stop();
             _loopTimer.Dispose();
             _rng.Dispose();
-            if (_fontTitle != null) _fontTitle.Dispose();
+            if (_fontBrand != null) _fontBrand.Dispose();
+            if (_fontPageTitle != null) _fontPageTitle.Dispose();
             if (_fontSection != null) _fontSection.Dispose();
             if (_fontMono != null) _fontMono.Dispose();
             if (_fontBold != null) _fontBold.Dispose();
@@ -1434,6 +2727,28 @@ internal static class Program
     [STAThread]
     private static void Main()
     {
+        try
+        {
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+        }
+        catch
+        {
+        }
+
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs e)
+        {
+            MessageBox.Show("Unexpected error: " + e.Exception.Message, "StarShifter", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        };
+        AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e)
+        {
+            Exception ex = e.ExceptionObject as Exception;
+            if (ex != null)
+            {
+                MessageBox.Show("Fatal error: " + ex.Message, "StarShifter", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        };
+
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         Application.Run(new MainForm());
